@@ -33,6 +33,9 @@ jobs:
         run: |
           mkdir -p _site
           cp web/index.html web/moonprove.js _site/
+          # Apache-2.0 S4(a)/S4(d): ship the full license text and the NOTICE
+          # with the published bundle, so https://.../LICENSE and /NOTICE resolve.
+          cp LICENSE NOTICE _site/
       - uses: actions/configure-pages@v4
       - uses: actions/upload-pages-artifact@v3
         with:

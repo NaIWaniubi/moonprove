@@ -204,7 +204,7 @@ fn f(n : nat) -> Int {
 | **仓库公开** | 公开仓库，连续提交历史，`examples/` 中每个样例的判决由 `test/verify_corpus.sh` 逐条核对 |
 | **能够运行** | `./dev.sh check` / `./dev.sh test` / `bash test/cli_smoke.sh` / `bash test/verify_corpus.sh` / `node test/web_e2e.mjs` 五条命令，全部在当前版本上跑通；`README.md` 开头就是可运行示例 |
 | **工作有效** | 0.1.0 是本期从零实现：求解器的四层流水线、路径敏感符号执行、循环归纳、CLI、浏览器 playground 均为本期新增 |
-| **开源合规** | Apache-2.0；依赖只有 `moonbitlang/x`（Apache-2.0），无移植、无参考代码 |
+| **开源合规** | Apache-2.0，完整许可证全文见 `LICENSE`，归属见 `NOTICE`；网页 bundle 内嵌 `moonbitlang/core` 运行时（Map / String-StringBuilder，Apache-2.0）已在 `NOTICE` 依 §4(d) 标注，Pages 站点随 bundle 发布 `/LICENSE` 与 `/NOTICE`；CLI 仅依赖 `moonbitlang/x`（Apache-2.0），无移植、无参考代码 |
 | **AI 可解释** | `docs/DESIGN.md` 逐层解释为什么这样实现，包括**三个曾导致错误证明的 bug** 及其修复——这是评审最容易验证"你真的理解"的地方 |
 
 ### 关于"工程量级"
@@ -241,6 +241,12 @@ docs/         设计与限制
 
 这些不是待办事项的搪塞，每一条都对应代码里一处明确的 `None` / `Outside` / `Unknown` 分支。
 
-## License
+## License & third-party
 
-Apache-2.0
+本项目以 **Apache-2.0** 授权，完整许可证全文见仓库根目录 `LICENSE`（§4(a) 要求随副本交付完整许可证，而非缩写版）。归属声明见 `NOTICE`。
+
+浏览器 bundle（`web/moonprove.js`）由 `moon build --target js` 生成，内嵌了 MoonBit 标准库 `moonbitlang/core` 的运行时部分——具体是 `Map` 与 `String` / `StringBuilder`，以及编译器链入的 JavaScript runtime——这些部分按其上游 **Apache-2.0** 许可随本项目再分发。`NOTICE` 已按 §4(d) 保留并指向上游 `moonbitlang/core` 的 LICENSE / NOTICE（https://github.com/moonbitlang/core）。注意：core 的 NOTICE 还列出其 `double` / `float` / `math` / `bigint` / `random` 等模块改编自 fdlibm、V8、Go、musl、FreeBSD——这些模块**不**被编译进本项目的 JS bundle，因此不随本项目分发，`NOTICE` 中已如实说明分发范围。
+
+CLI 唯一的外部依赖是 `moonbitlang/x`（Apache-2.0），同样不内嵌进网页 bundle。
+
+GitHub Pages 站点随 bundle 一并发布 `LICENSE` 与 `NOTICE`，即 https://naiwaniubi.github.io/moonprove/LICENSE 与 `/NOTICE` 均可访问（构建流程见 `.github/workflows/pages.yml`），页面页脚也直接链接到这两个文件并标注上述归属。`web/build.sh` 每次重新生成 bundle 时都会在最前面写一段 Apache-2.0 + `moonbitlang/core` 归属的注释头，使公开的 `moonprove.js` 自带许可说明。

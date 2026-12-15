@@ -38,7 +38,9 @@ moonprove 走反方向：对每条义务取否命题，问求解器"可满足吗
 
 ## 7 移植或参考说明
 
-不适用，不是移植项目。唯一依赖 `moonbitlang/x` 0.5.1（Apache-2.0）。本项目 Apache-2.0。
+不适用，不是移植项目。算法取自公开文献（Fourier–Motzkin、Hoare 逻辑），无移植、无参考代码。
+
+**开源许可与第三方（License & third-party）**：本项目 Apache-2.0，完整许可证全文随仓库交付（`LICENSE`，§4(a) 要求交付全文而非缩写），归属声明见 `NOTICE`。浏览器 bundle（`web/moonprove.js`）由 `moon build --target js` 生成，内嵌 `moonbitlang/core` 的 `Map` / `String`-`StringBuilder` 运行时与编译器链入的 JS runtime，按上游 Apache-2.0 随本项目再分发，`NOTICE` 已依 §4(d) 保留并指向上游 core 的 LICENSE / NOTICE。core 的 NOTICE 还列出其 `double`/`math`/`bigint`/`random` 等模块改编自 fdlibm、V8、Go、musl、FreeBSD——这些模块不编入本项目 JS bundle、不随本项目分发，`NOTICE` 中已如实说明分发范围。CLI 仅依赖 `moonbitlang/x` 0.5.1（Apache-2.0），不内嵌进网页 bundle。GitHub Pages 站点随 bundle 一并发布 `LICENSE` 与 `NOTICE`（https://naiwaniubi.github.io/moonprove/LICENSE、`/NOTICE` 均可访问），页脚直接链接二者并标注归属；`web/build.sh` 每次重生成 bundle 都会预置 Apache-2.0 + `moonbitlang/core` 的注释头。
 
 ## 8 GitHub 仓库链接
 

@@ -1,0 +1,69 @@
+   moonprove
+   Copyright 2026 Chen Yongrun (NaIWaniubi)
+
+   This product is licensed under the Apache License, Version 2.0 (the
+   "License"). You may not use this product except in compliance with the
+   License. A copy of the License is distributed alongside this product in
+   the file named LICENSE and is also available at:
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+===============================================================================
+Third-party attributions
+===============================================================================
+
+This product bundles portions of the MoonBit standard library, moonbitlang/core,
+which is licensed under the Apache License, Version 2.0.
+
+The compiled JavaScript bundle distributed with this product
+(web/moonprove.js, and the public site copy at
+https://naiwaniubi.github.io/moonprove/moonprove.js) embeds moonbitlang/core's
+Map and String / StringBuilder runtime implementations, together with the
+MoonBit JavaScript runtime support code that the MoonBit compiler links into
+the bundle. These portions of moonbitlang/core are redistributed here as part
+of the compiled bundle under their upstream Apache-2.0 license.
+
+Upstream project: moonbitlang/core
+    Source:    https://github.com/moonbitlang/core
+    License:   Apache License, Version 2.0
+    LICENSE:   https://github.com/moonbitlang/core/blob/main/LICENSE
+    NOTICE:    https://github.com/moonbitlang/core/blob/main/NOTICE
+
+As required by Section 4(d) of the Apache License, Version 2.0, the applicable
+attribution notice carried by the bundled moonbitlang/core portions is retained
+below, together with a note on which upstream notices do not pertain to this
+product.
+
+The bundled runtime portions (Map, String / StringBuilder and the JavaScript
+runtime) are covered by the general moonbitlang/core attribution:
+
+    This product includes software developed at
+    International Digital Economy Academy (https://www.idea.edu.cn/).
+
+Scope note -- what is NOT redistributed: the upstream moonbitlang/core NOTICE
+also documents that other parts of the full moonbitlang/core distribution are
+adapted from third parties, including the fdlibm math routines, the V8 project,
+the Go project (math/rand, math/big, internal/strconv), musl, and FreeBSD
+(their double, float, math, bigint and random packages). Those modules are not
+linked into moonprove's compiled JavaScript bundle and are therefore not
+distributed as part of this product. In line with the Apache-2.0 Section 4(d)
+provision to exclude notices that "do not pertain to any part of the Derivative
+Works", only the attribution above is required for the portions actually
+redistributed. The relevant excerpts of the upstream NOTICE are referenced
+rather than copied; recipients who obtain the complete moonbitlang/core
+distribution must comply with its full NOTICE, available at the link above.
+
+===============================================================================
+Note on this NOTICE
+===============================================================================
+
+This NOTICE is a legal notice, not a license. The terms of that license, and
+the rights and limitations it grants, are set out in the LICENSE file
+distributed with this product. The attributions above are provided for
+informational purposes only and do not modify the License.
