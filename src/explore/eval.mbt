@@ -2,120 +2,157 @@
 //
 // This is where the verifier's honesty lives. Every construct either maps to a
 // term with the *same* meaning at the program's bit width, or the translation
-// fails and the statement is reported as unsupported. There is no third option:
-// a "close enough" term is how a verifier ends up proving something false.
+// fails with a reason and the statement is reported as `unknown`. There is no
+// third option: a "close enough" term is how a verifier ends up proving
+// something false.
+
+///|
+/// The result of translating a surface expression.
+///
+/// `Unsupported` carries the reason so the report can say *why* an obligation
+/// was not decided instead of silently dropping it.
+pub(all) enum EvalResult {
+  /// A logical term with the same meaning at the program's width.
+  Value(@core.Term)
+  /// Outside the supported logic, with a human-readable reason.
+  Unsupported(String)
+}
 
 ///|
 /// Translate an expression under a symbolic store.
-///
-/// `None` means "outside the logic" — an unknown name, a call whose value is not
-/// modelled, or a division with a symbolic divisor (which the solver handles but
-/// whose definedness would need a separate guard this version does not emit).
 fn eval_expr(
   engine : Engine,
   expr : @symir.Expr,
   store : Map[String, SymVal],
-) -> @core.Term? {
+) -> EvalResult {
   match expr {
-    @symir.Expr::IntLit(lit) => Some(@core.Term::Lit(lit.value))
+    @symir.Expr::IntLit(lit) => Value(@core.Term::Lit(lit.value))
     @symir.Expr::VarRef(v) =>
       match store.get(v.name) {
-        Some(value) => Some(value.term)
-        None => None
+        None => Unsupported("unknown variable `" + v.name + "`")
+        Some(value) =>
+          match value.unknown {
+            None => Value(value.term)
+            Some(reason) =>
+              Unsupported(
+                "variable `" + v.name +
+                "` depends on an expression outside the supported logic: " + reason,
+              )
+          }
       }
     @symir.Expr::Len(len_) =>
       // A length is its own fresh symbolic variable, non-negative by the `Nat`
       // assumption the function's parameter list carries. Two `len(a)` in one
       // function must name the same length, so the variable is cached by name.
-      Some(len_term(engine, len_.name))
+      Value(len_term(engine, len_.name))
     @symir.Expr::Bin(bin) =>
-      match (eval_expr(engine, bin.lhs, store), eval_expr(engine, bin.rhs, store)) {
-        (Some(l), Some(r)) => bin_term(bin.op, l, r, width_of(store))
-        (_, _) => None
+      match eval_expr(engine, bin.lhs, store) {
+        Unsupported(reason) => Unsupported(reason)
+        Value(l) =>
+          match eval_expr(engine, bin.rhs, store) {
+            Unsupported(reason) => Unsupported(reason)
+            Value(r) => bin_term(bin.op, l, r, engine.width)
+          }
       }
     @symir.Expr::Un(un) =>
       match eval_expr(engine, un.operand, store) {
-        None => None
-        Some(t) =>
+        Unsupported(reason) => Unsupported(reason)
+        Value(t) =>
           match un.op {
-            @symir.UnOp::Neg => Some(@core.Term::Neg(t))
-            @symir.UnOp::Not => Some(@core.Term::Not(t))
+            // Unary minus wraps at the program's width, exactly like `+`/`-`.
+            @symir.UnOp::Neg => Value(@core.Term::Wrap(@core.Term::Neg(t), engine.width))
+            @symir.UnOp::Not => Value(@core.Term::Not(truthy(t)))
           }
       }
     @symir.Expr::Ite(ite) =>
-      match (
-        eval_expr(engine, ite.cond, store),
-        eval_expr(engine, ite.then_, store),
-        eval_expr(engine, ite.else_, store),
-      ) {
-        (Some(c), Some(a), Some(b)) => Some(@core.Term::Ite(c, a, b))
-        (_, _, _) => None
+      match eval_expr(engine, ite.cond, store) {
+        Unsupported(reason) => Unsupported(reason)
+        Value(c) =>
+          match eval_expr(engine, ite.then_, store) {
+            Unsupported(reason) => Unsupported(reason)
+            Value(a) =>
+              match eval_expr(engine, ite.else_, store) {
+                Unsupported(reason) => Unsupported(reason)
+                Value(b) => Value(@core.Term::Ite(c, a, b))
+              }
+          }
       }
-    @symir.Expr::App(_) => None
+    @symir.Expr::App(app) =>
+      Unsupported(
+        "call `" + app.name +
+        "(...)` in an expression is outside the supported logic",
+      )
   }
 }
 
 ///|
-/// The width every arithmetic term is wrapped to. Derived from the store's
-/// integer sorts, so a function verified at 32 bits wraps at 32.
-fn width_of(store : Map[String, SymVal]) -> Int {
-  let mut width = 32
-  store.each(fn(_name, value) {
-    match value.sort {
-      @core.Sort::Int(bits) => width = bits
-      _ => ()
-    }
-  })
-  width
-}
-
-///|
-/// A binary operator as a term.
+/// A binary operator as a term, or the reason it is outside the logic.
 ///
-/// Addition and multiplication wrap: at a fixed width, `a + b` is
-/// `wrap(a + b)`, and forgetting that is the classic way to "prove" a bound that
-/// overflows. Comparison yields 0/1, which matches MoonBit's `Bool` being a
-/// distinct type only at the surface: the solver speaks integers, so the
+/// Addition, subtraction, multiplication, and unary negation wrap at the
+/// program's fixed width, and forgetting that is the classic way to "prove" a
+/// bound that overflows. Comparison yields 0/1, which matches MoonBit's `Bool`
+/// being a distinct type only at the surface: the solver speaks integers, so the
 /// translation is `ite(c, 1, 0)` where a boolean is needed.
 fn bin_term(
   op : @symir.BinOp,
   l : @core.Term,
   r : @core.Term,
   width : Int,
-) -> @core.Term? {
+) -> EvalResult {
   match op {
-    @symir.BinOp::Add => Some(@core.Term::Wrap(@core.Term::Add(l, r), width))
-    @symir.BinOp::Sub => Some(@core.Term::Wrap(@core.Term::Sub(l, r), width))
+    @symir.BinOp::Add => Value(@core.Term::Wrap(@core.Term::Add(l, r), width))
+    @symir.BinOp::Sub => Value(@core.Term::Wrap(@core.Term::Sub(l, r), width))
     @symir.BinOp::Mul =>
       match r {
-        @core.Term::Lit(k) => Some(@core.Term::Wrap(@core.Term::MulLit(l, k), width))
+        @core.Term::Lit(k) =>
+          Value(@core.Term::Wrap(@core.Term::MulLit(l, k), width))
         _ =>
           match l {
-            @core.Term::Lit(k) => Some(@core.Term::Wrap(@core.Term::MulLit(r, k), width))
+            @core.Term::Lit(k) =>
+              Value(@core.Term::Wrap(@core.Term::MulLit(r, k), width))
             // A product of two symbolic values is outside the logic on purpose:
             // the solver would have to be non-linear, and a bound proved by a
             // non-linear solver that is not complete is not a proof.
-            _ => None
+            _ =>
+              Unsupported(
+                "non-linear multiplication of two symbolic values is outside the supported logic",
+              )
           }
       }
     @symir.BinOp::Div =>
       match r {
-        @core.Term::Lit(k) => if k == 0 { None } else { Some(@core.Term::DivLit(l, k)) }
-        _ => None
+        @core.Term::Lit(k) =>
+          if k == 0 {
+            Unsupported("division by zero")
+          } else {
+            Value(@core.Term::DivLit(l, k))
+          }
+        _ =>
+          Unsupported(
+            "division by a symbolic value is outside the supported logic (use a non-zero literal divisor)",
+          )
       }
     @symir.BinOp::Mod =>
       match r {
-        @core.Term::Lit(k) => if k == 0 { None } else { Some(@core.Term::ModLit(l, k)) }
-        _ => None
+        @core.Term::Lit(k) =>
+          if k == 0 {
+            Unsupported("remainder by zero")
+          } else {
+            Value(@core.Term::ModLit(l, k))
+          }
+        _ =>
+          Unsupported(
+            "remainder by a symbolic value is outside the supported logic (use a non-zero literal divisor)",
+          )
       }
-    @symir.BinOp::Lt => Some(@core.Term::Lt(l, r))
-    @symir.BinOp::Le => Some(@core.Term::Le(l, r))
-    @symir.BinOp::Gt => Some(@core.Term::Lt(r, l))
-    @symir.BinOp::Ge => Some(@core.Term::Le(r, l))
-    @symir.BinOp::Eq => Some(@core.Term::Eq(l, r))
-    @symir.BinOp::Ne => Some(@core.Term::Ne(l, r))
-    @symir.BinOp::And => Some(@core.Term::And(truthy(l), truthy(r)))
-    @symir.BinOp::Or => Some(@core.Term::Or(truthy(l), truthy(r)))
+    @symir.BinOp::Lt => Value(@core.Term::Lt(l, r))
+    @symir.BinOp::Le => Value(@core.Term::Le(l, r))
+    @symir.BinOp::Gt => Value(@core.Term::Lt(r, l))
+    @symir.BinOp::Ge => Value(@core.Term::Le(r, l))
+    @symir.BinOp::Eq => Value(@core.Term::Eq(l, r))
+    @symir.BinOp::Ne => Value(@core.Term::Ne(l, r))
+    @symir.BinOp::And => Value(@core.Term::And(truthy(l), truthy(r)))
+    @symir.BinOp::Or => Value(@core.Term::Or(truthy(l), truthy(r)))
   }
 }
 

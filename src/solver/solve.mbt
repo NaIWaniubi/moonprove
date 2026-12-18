@@ -48,10 +48,41 @@ pub fn solve(
   constraints : Array[@core.Term],
   budget? : Budget = Budget::default(),
 ) -> (@core.Sat, Trace) {
+  solve_budgeted(vars, constraints, budget, 0)
+}
+
+///|
+/// The implementation of `solve`, with the disjunction-split depth carried
+/// explicitly so a pathological formula cannot recurse without bound.
+fn solve_budgeted(
+  vars : Array[@core.SymVar],
+  constraints : Array[@core.Term],
+  budget : Budget,
+  depth : Int,
+) -> (@core.Sat, Trace) {
   let stepped : Array[@core.SolverStep] = []
   let sorts : Map[Int32, @core.Sort] = Map([])
   for v in vars {
     sorts.set(v.id, v.sort)
+  }
+  // A variable that occurs in a constraint but has no sort/range must never be
+  // silently treated as a constant: fail closed with Unknown instead.
+  let used_ids : Array[Int32] = []
+  let seen_ids : Set[Int32] = Set([])
+  for c in constraints {
+    collect_vars(c, seen_ids, used_ids)
+  }
+  for id in used_ids {
+    match sorts.get(id) {
+      None =>
+        return (
+          @core.Sat::Unknown(
+            "constraint mentions an unregistered variable v" + id.to_string(),
+          ),
+          { steps: stepped, bounds: [], tried: 0 },
+        )
+      Some(_) => ()
+    }
   }
   let normalized = constraints.map(fn(c) { simplify_with(c, sorts) })
   let impossible = normalized.any(fn(c) {
@@ -90,6 +121,78 @@ pub fn solve(
     // assignment is a model.
     return (@core.Sat::Sat(Map([])), { steps: stepped, bounds: [], tried: 0, })
   }
+  // Case-split on a top-level disjunction: Γ ∧ (a ∨ b) is unsatisfiable iff both
+  // Γ ∧ a and Γ ∧ b are. De Morgan turns the negation of a conjunctive
+  // assertion into a disjunction, and without this split the linear refuter
+  // would report `Outside` and the search would give up on a provable goal.
+  let mut or_index = -1
+  let mut ki = 0
+  while ki < keep.length() {
+    match keep[ki] {
+      @core.Term::Or(_, _) => if or_index < 0 {
+        or_index = ki
+      }
+      _ => ()
+    }
+    ki = ki + 1
+  }
+  if or_index >= 0 {
+    if depth >= 8 {
+      return (
+        @core.Sat::Unknown("too many disjunction splits"),
+        { steps: stepped, bounds: [], tried: 0 },
+      )
+    }
+    let disj = keep[or_index]
+    match disj {
+      @core.Term::Or(a, b) => {
+        let rest : Array[@core.Term] = []
+        let mut j = 0
+        while j < keep.length() {
+          if j != or_index {
+            rest.push(keep[j])
+          }
+          j = j + 1
+        }
+        let left = rest.copy()
+        left.push(a)
+        let (lsat, ltrace) = solve_budgeted(vars, left, budget, depth + 1)
+        match lsat {
+          @core.Sat::Sat(m) => return (@core.Sat::Sat(m), ltrace)
+          _ => ()
+        }
+        let right = rest.copy()
+        right.push(b)
+        let (rsat, rtrace) = solve_budgeted(vars, right, budget, depth + 1)
+        match rsat {
+          @core.Sat::Sat(m) => return (@core.Sat::Sat(m), rtrace)
+          _ => ()
+        }
+        match (lsat, rsat) {
+          (@core.Sat::Unsat, @core.Sat::Unsat) => {
+            stepped.push({
+              kind: "split",
+              detail: "every disjunct is unsatisfiable",
+              depth: 1,
+            })
+            return (@core.Sat::Unsat, { steps: stepped, bounds: [], tried: 0 })
+          }
+          (@core.Sat::Unknown(reason), _) =>
+            return (
+              @core.Sat::Unknown("disjunction branch: " + reason),
+              { steps: stepped, bounds: [], tried: 0 },
+            )
+          (_, @core.Sat::Unknown(reason)) =>
+            return (
+              @core.Sat::Unknown("disjunction branch: " + reason),
+              { steps: stepped, bounds: [], tried: 0 },
+            )
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
   // Fourier–Motzkin decides the linear fragment outright. `Yes` is a proof of
   // unsatisfiability over the reals, hence over the integers; `No` means the
   // rational relaxation is satisfiable, so the integer question is still open and
@@ -112,17 +215,14 @@ pub fn solve(
   // what makes a midpoint bound provable instead of merely plausible.
   let divided = unwrapped.map(fn(c) { clear_division(c) })
   let bounds_conflict = match narrowed {
-    Some(ranges) => {
-      // Replace each division by a positive literal with the tightest value its
-      // operand's range forces, when that range is one-sided. `x / 2` with
-      // x >= 0 becomes `0 / 2`; with x < 0 it becomes `(lo) / 2`. That is a
-      // rewrite valid *on this path*, so it can only help a refutation.
-      let substituted = divided.map(fn(c) { subst_divisions(c, ranges) })
-      refuted_by_bounds(substituted, ranges) ||
-        refuted_by_bounds(divided, ranges) ||
+    Some(ranges) =>
+      // Only meaning-preserving rewrites feed the interval check. Replacing a
+      // division by one endpoint of its operand's range (an earlier version of
+      // this file did that) is NOT implied by the original constraint and can
+      // refute satisfiable queries.
+      refuted_by_bounds(divided, ranges) ||
         refuted_by_bounds(unwrapped, ranges) ||
         refuted_by_bounds(keep, ranges)
-    }
     None => false
   }
   if bounds_conflict {
@@ -732,7 +832,9 @@ fn probe_boundaries(
     }
   }
   // Every combination of "one variable moved to a candidate" over the base
-  // assignment, which covers the shapes the interpreter emits.
+  // assignment, then pairs of variables moved to candidates. A model is only
+  // accepted if it stays inside every variable's declared range: a candidate
+  // constant from a constraint may lie outside a small sort's box.
   let mut index = 0
   while index < candidates.length() {
     let c = candidates[index]
@@ -741,20 +843,71 @@ fn probe_boundaries(
     for id in ids {
       all.set(id, c)
     }
-    if constraints.all(fn(t) { eval_bool(t, all) }) {
+    if probe_accept(all, ranges, constraints) {
       return Some(all)
     }
     // One variable at c, the rest at their lower bound.
     for id in ids {
       let one = model.copy()
       one.set(id, c)
-      if constraints.all(fn(t) { eval_bool(t, one) }) {
+      if probe_accept(one, ranges, constraints) {
         return Some(one)
       }
     }
     index = index + 1
   }
+  // Two variables moved together: many post-loop and preservation queries need
+  // two variables at specific boundary values at once (for example `i <= 0`,
+  // `i < n`, `i + 1 > 0` has the model `i = 0, n = 1`).
+  let var_limit = if ids.length() < 6 { ids.length() } else { 6 }
+  let cand_limit = if candidates.length() < 32 { candidates.length() } else { 32 }
+  let mut ia = 0
+  while ia < var_limit {
+    let mut ib = ia + 1
+    while ib < var_limit {
+      let mut ci = 0
+      while ci < cand_limit {
+        let mut cj = 0
+        while cj < cand_limit {
+          let pair = model.copy()
+          pair.set(ids[ia], candidates[ci])
+          pair.set(ids[ib], candidates[cj])
+          if probe_accept(pair, ranges, constraints) {
+            return Some(pair)
+          }
+          cj = cj + 1
+        }
+        ci = ci + 1
+      }
+      ib = ib + 1
+    }
+    ia = ia + 1
+  }
   None
+}
+
+///|
+/// A candidate model is real only if it satisfies every constraint *and* each
+/// variable stays inside its sort's range.
+fn probe_accept(
+  model : Map[Int32, Int],
+  ranges : Map[Int32, (Int, Int)],
+  constraints : Array[@core.Term],
+) -> Bool {
+  let mut ok = true
+  model.each(fn(id, value) {
+    match ranges.get(id) {
+      Some(r) =>
+        if value < r.0 || value > r.1 {
+          ok = false
+        }
+      None => ok = false
+    }
+  })
+  if !ok {
+    return false
+  }
+  constraints.all(fn(t) { eval_bool(t, model) })
 }
 
 ///|
@@ -923,15 +1076,24 @@ fn drop_redundant_wraps(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> @cor
     Wrap(inner, width) =>
       match term_range(inner, ranges) {
         Some((low, high)) => {
-          // The tool's own representable box for a width is
-          // `[-2^(w-1), 2^(w-1) - 1]`, and no narrower box is claimed: a term
-          // whose range lies inside it cannot wrap, so the wrap is the identity.
-          // `wrap` only changes a value that leaves `[-half, half). This
-          // implementation of wrap leaves `half` itself unchanged, so the safe
-          // condition is the one below — the asymmetric box the tool uses reaches
-          // exactly `half` on the far side.
-          let half = half_range(width)
-          if low >= 0 - half && high <= half {
+          // `wrap(n, w)` flips a value at `half = 2^(w-1)`, so the wrap is the
+          // identity only when the operand's range lies in [-half, half - 1].
+          // The comparison is done in Int64 because for w = 32 the threshold
+          // 2^31 does not fit the 32-bit Int used on the wasm target (the
+          // earlier condition compared against the capped analysis bound 2^30
+          // and, after tightening, rejected safe identities such as x + 1).
+          let fits = if width <= 0 || width > 62 {
+            true
+          } else {
+            let mut half64 : Int64 = 1L
+            let mut i = 1
+            while i < width {
+              half64 = half64 * 2L
+              i = i + 1
+            }
+            low.to_int64() >= 0L - half64 && high.to_int64() < half64
+          }
+          if fits {
             drop_redundant_wraps(inner, ranges)
           } else {
             Wrap(drop_redundant_wraps(inner, ranges), width)
@@ -1030,12 +1192,20 @@ fn term_range(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> (Int, Int)? {
         None => None
       }
     Wrap(a, w) =>
-      match term_range(a, ranges) {
-        Some(_) => {
-          let half = half_range(w)
-          Some((0 - half, half - 1))
+      if w > 31 {
+        // The true result range of a 32-bit wrap is [-2^31, 2^31 - 1], whose
+        // upper bound does not fit the 32-bit Int used by the wasm target.
+        // Claiming the narrower analysis box here would be an unsound
+        // under-approximation whenever the wrapped operand leaves that box.
+        None
+      } else {
+        match term_range(a, ranges) {
+          Some(_) => {
+            let half = half_range(w)
+            Some((0 - half, half - 1))
+          }
+          None => None
         }
-        None => None
       }
     Ite(_, a, b) =>
       match (term_range(a, ranges), term_range(b, ranges)) {
@@ -1047,84 +1217,89 @@ fn term_range(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> (Int, Int)? {
 }
 
 ///|
-/// Substitute a division by a positive literal with the tightest bound its
-/// operand's range implies, when the range reaches that bound.
+/// Clear a division by a positive literal from a comparison, without requiring
+/// the other side to be a constant.
 ///
-/// `x / 2` with `x` in `[lo, hi]` lies in `[floor(lo/2), floor(hi/2)]`. Replacing
-/// the division by the endpoint that matters for the comparison keeps the
-/// constraint *implied* by the original on this path — which is what a refutation
-/// needs: if the implied constraint is unsatisfiable, so was the original.
-fn subst_divisions(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> @core.Term {
-  match t {
-    DivLit(a, k) =>
-      if k <= 0 {
-        DivLit(subst_divisions(a, ranges), k)
-      } else {
-        match term_range(a, ranges) {
-          Some(r) =>
-            // When the operand cannot be negative, its quotient cannot be either.
-            if r.0 >= 0 {
-              Lit(euclid_div(r.0, k))
-            } else if r.1 < 0 {
-              Lit(euclid_div(r.1, k))
-            } else {
-              DivLit(subst_divisions(a, ranges), k)
-            }
-          None => DivLit(subst_divisions(a, ranges), k)
-        }
-      }
-    Add(a, b) => Add(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Sub(a, b) => Sub(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    MulLit(a, k) => MulLit(subst_divisions(a, ranges), k)
-    ModLit(a, k) => ModLit(subst_divisions(a, ranges), k)
-    Neg(a) => Neg(subst_divisions(a, ranges))
-    Abs(a) => Abs(subst_divisions(a, ranges))
-    Lt(a, b) => Lt(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Le(a, b) => Le(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Eq(a, b) => Eq(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Ne(a, b) => Ne(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    And(a, b) => And(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Or(a, b) => Or(subst_divisions(a, ranges), subst_divisions(b, ranges))
-    Not(a) => Not(subst_divisions(a, ranges))
-    _ => t
-  }
-}
-
-///|
-/// `t / k REL c`  ->  `t REL c*k` (with the strictness adjusted for the floor), for
-/// a positive literal `k` and a constant right-hand side.
+/// For integer `a`, positive literal `k` and integer `b` (Euclidean floor
+/// division):
+///   `a / k <  b`  <=>  `a < b * k`
+///   `a / k <= b`  <=>  `a < (b + 1) * k`
+///   `b <  a / k`  <=>  `(b + 1) * k <= a`
+///   `b <= a / k`  <=>  `b * k <= a`
+///   `a / k == b`  <=>  `b * k <= a < (b + 1) * k`
 ///
-/// Both directions of the equivalence hold over the integers, so the rewrite is
-/// meaning-preserving — which is what lets it feed a refutation.
+/// Both directions hold over the integers, so the rewrite is meaning-preserving
+/// and safe to feed to refutation. The other side may be any term, not just a
+/// literal: this is what lets the midpoint query `(lo + hi) / 2 >= lo` reach the
+/// linear solver. (An earlier version also tried replacing divisions by the
+/// endpoint of the operand's range; that is *not* implied by the original and
+/// was removed because it could refute satisfiable queries.)
 fn clear_division(t : @core.Term) -> @core.Term {
   match t {
-    Lt(DivLit(a, k), Lit(c)) =>
-      if k <= 0 {
-        t
-      } else {
-        // `a / k < c`  <=>  `a < c * k`
-        Lt(clear_division(a), Lit(c * k))
+    Lt(a, b) =>
+      match a {
+        DivLit(inner, k) =>
+          if k > 0 {
+            Lt(clear_division(inner), MulLit(clear_division(b), k))
+          } else {
+            t
+          }
+        _ =>
+          match b {
+            DivLit(inner, k) =>
+              if k > 0 {
+                Le(MulLit(Add(clear_division(a), Lit(1)), k), clear_division(inner))
+              } else {
+                t
+              }
+            _ => Lt(a, b)
+          }
       }
-    Le(DivLit(a, k), Lit(c)) =>
-      if k <= 0 {
-        t
-      } else {
-        // `a / k <= c`  <=>  `a < (c + 1) * k`
-        Lt(clear_division(a), Lit((c + 1) * k))
+    Le(a, b) =>
+      match a {
+        DivLit(inner, k) =>
+          if k > 0 {
+            Lt(clear_division(inner), MulLit(Add(clear_division(b), Lit(1)), k))
+          } else {
+            t
+          }
+        _ =>
+          match b {
+            DivLit(inner, k) =>
+              if k > 0 {
+                Le(MulLit(clear_division(a), k), clear_division(inner))
+              } else {
+                t
+              }
+            _ => Le(a, b)
+          }
       }
-    Lt(Lit(c), DivLit(a, k)) =>
-      if k <= 0 {
-        t
-      } else {
-        // `c < a / k`  <=>  `(c + 1) * k <= a`
-        Le(Lit((c + 1) * k), clear_division(a))
-      }
-    Le(Lit(c), DivLit(a, k)) =>
-      if k <= 0 {
-        t
-      } else {
-        // `c <= a / k`  <=>  `c * k <= a`
-        Le(Lit(c * k), clear_division(a))
+    Eq(a, b) =>
+      match a {
+        DivLit(inner, k) =>
+          if k > 0 {
+            let rhs = clear_division(b)
+            And(
+              Le(MulLit(rhs, k), clear_division(inner)),
+              Lt(clear_division(inner), MulLit(Add(rhs, Lit(1)), k)),
+            )
+          } else {
+            t
+          }
+        _ =>
+          match b {
+            DivLit(inner, k) =>
+              if k > 0 {
+                let lhs = clear_division(a)
+                And(
+                  Le(MulLit(lhs, k), clear_division(inner)),
+                  Lt(clear_division(inner), MulLit(Add(lhs, Lit(1)), k)),
+                )
+              } else {
+                t
+              }
+            _ => Eq(a, b)
+          }
       }
     And(a, b) => And(clear_division(a), clear_division(b))
     Or(a, b) => Or(clear_division(a), clear_division(b))

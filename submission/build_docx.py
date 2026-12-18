@@ -1,7 +1,7 @@
 # Build submission/PROPOSAL.docx from PROPOSAL.md: the same four sample
 # sections on one A4 page. Layout matches the PDF in structure, not in points:
-# the DOCX uses 9mm top/bottom margins and 9.6pt body type (the PDF's CSS uses
-# 12mm and 10.1pt), tuned so both render as exactly one page.
+# the DOCX uses 7mm top/bottom margins and 9.4pt body type, tuned so the
+# generated document renders as exactly one page.
 #
 # Usage: python submission/build_docx.py
 # Then:  powershell -NoProfile -ExecutionPolicy Bypass -File submission/docx_pages.ps1 -Docx <docx-path> -Pdf <pdf-path>
@@ -21,7 +21,7 @@ SOURCE = os.path.join(ROOT, 'PROPOSAL.md')
 TARGET = os.path.join(ROOT, 'submission', 'PROPOSAL.docx')
 
 BODY_FONT = 'Microsoft YaHei'
-BODY_PT = 9.6
+BODY_PT = 9.4
 TITLE_PT = 18
 HEADING_PT = 12.2
 
@@ -74,8 +74,8 @@ def build():
     section = doc.sections[0]
     section.page_width = Mm(210)
     section.page_height = Mm(297)
-    section.top_margin = Mm(9)
-    section.bottom_margin = Mm(9)
+    section.top_margin = Mm(7)
+    section.bottom_margin = Mm(7)
     section.left_margin = Mm(14)
     section.right_margin = Mm(14)
 

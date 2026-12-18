@@ -39,7 +39,7 @@ check "violated exits 1" "1" "$code"
 
 # an undecided file exits 3, distinct from both
 set +e
-run verify examples/04_overflow.mbt > /dev/null 2>&1
+run verify examples/07_loop_no_invariant.mbt > /dev/null 2>&1
 code=$?
 set -e
 check "undecided exits 3" "3" "$code"

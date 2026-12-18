@@ -154,15 +154,20 @@ test "a division by a literal keeps the assertion provable" {
 }
 
 ///|
-test "a sum that can overflow is not proven positive" {
-  // At 32 bits `x + y` wraps: x = y = MAX gives MIN, so `x + y > 0` is false for
-  // some inputs and the tool must not claim otherwise. A verifier that ignored
-  // wrapping would "prove" this and be wrong.
+test "a sum that can overflow at a narrow width is not proven positive" {
+  // At 8 bits the domain is [-128, 127], so x = y = 64 makes `x + y` wrap to
+  // -128 and `x + y > 0` is false. A verifier that ignored wrapping would
+  // "prove" this and be wrong. (At the default 32-bit domain [-2^30, 2^30-1]
+  // two such values cannot overflow, and there the assertion is genuinely
+  // true — which is why this test pins the width explicitly.)
   let source =
     "fn f(x : Int, y : Int) {\n  if x > 0 && y > 0 {\n    assert x + y > 0\n  }\n}\n"
-  let got = verdicts(source)
-  assert_eq(got.length(), 1)
-  assert_false(got[0].contains("holds"))
+  let report = verify(source, width=8)
+  assert_eq(report.results.length(), 1)
+  match report.results[0].outcome {
+    Holds => abort("wrapping sum was proven positive at 8 bits")
+    _ => ()
+  }
 }
 
 ///|
@@ -180,8 +185,135 @@ test "a sum with bounded operands is proven positive" {
 test "postconditions are checked at every exit" {
   let source =
     "ensure r >= 0\nfn f(x : Int) {\n  if x > 0 {\n    return x\n  }\n  return 0\n}\n"
-  let report = verify(source)
-  // The postcondition names a value the language cannot reference yet, so the
-  // ensure is reported as unsupported rather than silently dropped.
-  assert_true(report.results.length() >= 0)
+  let got = verdicts(source)
+  // The postcondition names `r`, which the language cannot reference, so every
+  // exit reports an `ensure` obligation as unknown — never silently dropped.
+  assert_true(got.length() >= 1)
+  for line in got {
+    assert_true(line.contains("ensure"))
+    assert_true(line.contains("unknown"))
+  }
+}
+
+///|
+test "an assertion after a loop is not proved from pre-loop values" {
+  // `i == 0` is false after the loop for n > 0. The earlier engine kept the
+  // pre-loop binding `i = 0` after the loop and marked this proven.
+  let source =
+    "fn f(n : nat) -> Int {\n  let mut i = 0\n  while i < n invariant i >= 0 {\n    i = i + 1\n  }\n  assert i == 0\n  return i\n}\n"
+  let got = verdicts(source)
+  let assert_lines = got.filter(fn(v) { v.contains("assert") })
+  assert_eq(assert_lines.length(), 1)
+  assert_true(assert_lines[0].contains("violated"))
+}
+
+///|
+test "loop preservation is checked on the post-body state" {
+  // Invariant i <= 0 is false after one iteration from i = 0, n = 1. The
+  // earlier engine evaluated the invariant in the pre-body store, where it was
+  // already assumed, and proved preservation vacuously.
+  let source =
+    "fn f(n : nat) {\n  let mut i = 0\n  while i < n invariant i <= 0 {\n    i = i + 1\n  }\n}\n"
+  let got = verdicts(source)
+  let preserved = got.filter(fn(v) { v.contains("invariant preserved") })
+  assert_eq(preserved.length(), 1)
+  assert_true(preserved[0].contains("violated"))
+}
+
+///|
+test "multiple invariants are conjoined for the entry obligation" {
+  // With i = 0, i >= 0 holds but i > 0 fails, so the conjunction fails on
+  // entry. Negating the conjunction is a disjunction; negating each conjunct
+  // separately (the earlier bug) asked for both to fail and proved it.
+  let source =
+    "fn f(n : nat) {\n  let mut i = 0\n  while i < n invariant i >= 0 invariant i > 0 {\n    i = i + 1\n  }\n}\n"
+  let got = verdicts(source)
+  let entry = got.filter(fn(v) { v.contains("invariant on entry") })
+  assert_eq(entry.length(), 1)
+  assert_true(entry[0].contains("violated"))
+}
+
+///|
+test "an unsupported assertion is reported as unknown, not skipped" {
+  let source =
+    "fn f(x : Int) {\n  assert x * x >= 0\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("assert"))
+  assert_true(got[0].contains("unknown"))
+}
+
+///|
+test "a binding from an unsupported expression keeps later assertions visible" {
+  let source =
+    "fn f(x : Int) {\n  let y = x * x\n  assert y >= 0\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("assert"))
+  assert_true(got[0].contains("unknown"))
+}
+
+///|
+test "an unsupported branch condition still checks assertions inside" {
+  let source =
+    "fn f(x : Int) {\n  if x * x > 0 {\n    assert x == 0\n  }\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("assert"))
+  assert_true(got[0].contains("unknown"))
+}
+
+///|
+test "an assertion after an unverified loop is not proved from stale bindings" {
+  let source =
+    "fn f(n : nat) -> Int {\n  let mut i = 0\n  while i < n {\n    i = i + 1\n  }\n  assert i == 0\n  return i\n}\n"
+  let got = verdicts(source)
+  let assert_lines = got.filter(fn(v) { v.contains("assert") })
+  assert_eq(assert_lines.length(), 1)
+  assert_true(assert_lines[0].contains("unknown"))
+}
+
+///|
+test "a require condition is assumed by the body" {
+  let source =
+    "require n > 5\nfn f(n : nat) {\n  assert n > 0\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 2)
+  assert_true(got[0].contains("require"))
+  assert_true(got[1].contains("assert"))
+  assert_true(got[1].contains("holds"))
+}
+
+///|
+test "division substitution does not refute a satisfiable query" {
+  // x = 20 violates the assertion; an unsound rewrite that replaced x / 2 with
+  // the lower endpoint 0 used to refute the counterexample query and prove it.
+  let source =
+    "fn f(x : Int) {\n  if x >= 0 && x <= 100 {\n    assert x / 2 + 1 < 10\n  }\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("violated"))
+}
+
+///|
+test "wrap at the 4-bit boundary is not dropped" {
+  // At 4 bits, x = 7 makes x + 1 wrap to -8, so the assertion is false there.
+  let source =
+    "fn f(x : Int) {\n  assert x + 1 != -8\n}\n"
+  let report = verify(source, width=4)
+  assert_eq(report.results.length(), 1)
+  match report.results[0].outcome {
+    Violated(_, _) => ()
+    _ => abort("wrap boundary case was not refuted")
+  }
+}
+
+///|
+test "gcd normalisation does not move an inequality boundary" {
+  // At x = -1, 2*x + 1 = -1 < 0, so the assertion is false.
+  let source =
+    "fn f(x : Int) {\n  if x >= -1 && x <= 5 {\n    assert x * 2 + 1 >= 0\n  }\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("violated"))
 }

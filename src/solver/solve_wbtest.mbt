@@ -160,18 +160,24 @@ test "the solver agrees with brute force on every small query" {
 
 ///|
 test "a wide range that cannot be enumerated reports unknown" {
-  // Two 30-bit variables, no constraint to narrow them: the product is far
-  // beyond the assignment budget, so the answer must be Unknown rather than a
-  // silent wrong answer.
+  // Three 30-bit variables linked by one equation: no single variable or pair
+  // of boundary probes closes the equation, and the product is far beyond the
+  // assignment budget, so the answer is Unknown rather than a silent wrong one.
   let vars : Array[@core.SymVar] = [
     @core.SymVar::{ id: 1, name: "a", sort: @core.Sort::Int(30) },
     @core.SymVar::{ id: 2, name: "b", sort: @core.Sort::Int(30) },
+    @core.SymVar::{ id: 3, name: "c", sort: @core.Sort::Int(30) },
   ]
   let tiny : Budget = { nodes: 1000, assignments: 500 }
-  let (sat, _) = solve(vars, [@core.Eq(@core.Add(@core.Var(1), @core.Var(2)), @core.Lit(1))], budget=tiny)
+  let query : @core.Term = @core.Eq(
+    @core.Add(@core.Add(@core.Var(1), @core.Var(2)), @core.Var(3)),
+    @core.Lit(12345),
+  )
+  let (sat, _) = solve(vars, [query], budget=tiny)
   match sat {
     @core.Sat::Unknown(_) => ()
-    _ => abort("expected Unknown for an unenumerable space")
+    @core.Sat::Unsat => abort("a satisfiable wide query was reported Unsat")
+    @core.Sat::Sat(m) => assert_true(eval_bool(query, m))
   }
 }
 
@@ -183,4 +189,235 @@ test "an empty range is unsatisfiable" {
   // A 4-bit signed range is [-8, 7], so v1 < -8 leaves nothing.
   let (sat, _) = solve(vars, [@core.Lt(@core.Var(1), @core.Lit(0 - 8))])
   assert_true(is_unsat(sat))
+}
+
+///|
+/// A small deterministic generator for the differential test below.
+fn qrand(state : Array[Int]) -> Int {
+  state[0] = (state[0] * 75 + 74) % 65537
+  state[0]
+}
+
+///|
+fn gen_int_term(rng : Array[Int], depth : Int) -> @core.Term {
+  let pick = qrand(rng) % 12
+  if depth <= 0 || pick < 4 {
+    match qrand(rng) % 3 {
+      0 => @core.Term::Lit(qrand(rng) % 17 - 8)
+      1 => @core.Term::Var(1)
+      _ => @core.Term::Var(2)
+    }
+  } else {
+    match pick % 7 {
+      0 =>
+        @core.Term::Add(
+          gen_int_term(rng, depth - 1),
+          gen_int_term(rng, depth - 1),
+        )
+      1 =>
+        @core.Term::Sub(
+          gen_int_term(rng, depth - 1),
+          gen_int_term(rng, depth - 1),
+        )
+      2 =>
+        @core.Term::MulLit(
+          gen_int_term(rng, depth - 1),
+          qrand(rng) % 5 - 2,
+        )
+      3 =>
+        @core.Term::Wrap(
+          @core.Term::Add(
+            gen_int_term(rng, depth - 1),
+            gen_int_term(rng, depth - 1),
+          ),
+          4,
+        )
+      4 =>
+        @core.Term::DivLit(
+          gen_int_term(rng, depth - 1),
+          1 + qrand(rng) % 3,
+        )
+      5 =>
+        @core.Term::ModLit(
+          gen_int_term(rng, depth - 1),
+          1 + qrand(rng) % 3,
+        )
+      _ => @core.Term::Neg(gen_int_term(rng, depth - 1))
+    }
+  }
+}
+
+///|
+fn gen_bool_term(rng : Array[Int], depth : Int) -> @core.Term {
+  if depth <= 0 || qrand(rng) % 3 == 0 {
+    let a = gen_int_term(rng, depth)
+    let b = gen_int_term(rng, depth)
+    match qrand(rng) % 5 {
+      0 => @core.Term::Lt(a, b)
+      1 => @core.Term::Le(a, b)
+      2 => @core.Term::Eq(a, b)
+      3 => @core.Term::Ne(a, b)
+      _ => @core.Term::Lt(b, a)
+    }
+  } else {
+    match qrand(rng) % 6 {
+      0 =>
+        @core.Term::And(
+          gen_bool_term(rng, depth - 1),
+          gen_bool_term(rng, depth - 1),
+        )
+      1 =>
+        @core.Term::Or(
+          gen_bool_term(rng, depth - 1),
+          gen_bool_term(rng, depth - 1),
+        )
+      2 => @core.Term::Not(gen_bool_term(rng, depth - 1))
+      3 => @core.Term::True
+      4 => @core.Term::False
+      _ =>
+        @core.Term::Eq(
+          @core.Term::Ite(
+            gen_bool_term(rng, depth - 1),
+            gen_int_term(rng, depth - 1),
+            gen_int_term(rng, depth - 1),
+          ),
+          @core.Term::Lit(0),
+        )
+    }
+  }
+}
+
+///|
+fn term_str(t : @core.Term) -> String {
+  match t {
+    @core.Term::Lit(n) => n.to_string()
+    @core.Term::Var(id) => "v" + id.to_string()
+    @core.Term::Add(a, b) => "(" + term_str(a) + "+" + term_str(b) + ")"
+    @core.Term::Sub(a, b) => "(" + term_str(a) + "-" + term_str(b) + ")"
+    @core.Term::MulLit(a, k) => "(" + term_str(a) + "*" + k.to_string() + ")"
+    @core.Term::DivLit(a, k) => "(" + term_str(a) + "/" + k.to_string() + ")"
+    @core.Term::ModLit(a, k) => "(" + term_str(a) + "%" + k.to_string() + ")"
+    @core.Term::Neg(a) => "(-" + term_str(a) + ")"
+    @core.Term::Wrap(a, w) => "w" + w.to_string() + "(" + term_str(a) + ")"
+    @core.Term::Ite(c, a, b) =>
+      "(ite " + term_str(c) + " " + term_str(a) + " " + term_str(b) + ")"
+    @core.Term::Lt(a, b) => "(" + term_str(a) + "<" + term_str(b) + ")"
+    @core.Term::Le(a, b) => "(" + term_str(a) + "<=" + term_str(b) + ")"
+    @core.Term::Eq(a, b) => "(" + term_str(a) + "==" + term_str(b) + ")"
+    @core.Term::Ne(a, b) => "(" + term_str(a) + "!=" + term_str(b) + ")"
+    @core.Term::Not(a) => "!" + term_str(a)
+    @core.Term::And(a, b) => "(" + term_str(a) + "&&" + term_str(b) + ")"
+    @core.Term::Or(a, b) => "(" + term_str(a) + "||" + term_str(b) + ")"
+    @core.Term::True => "true"
+    @core.Term::False => "false"
+    _ => "?"
+  }
+}
+
+///|
+fn model_str(model : Map[Int32, Int]) -> String {
+  let parts : Array[String] = []
+  model.each(fn(id, v) { parts.push("v" + id.to_string() + "=" + v.to_string()) })
+  parts.sort()
+  parts.join(", ")
+}
+
+///|
+/// Brute force over the 4-bit domain [-8, 7] x [-8, 7].
+fn brute_has_model(
+  constraints : Array[@core.Term],
+) -> Bool {
+  let env : Map[Int32, Int] = Map([])
+  let mut x = -8
+  while x <= 7 {
+    let mut y = -8
+    while y <= 7 {
+      env.set(1, x)
+      env.set(2, y)
+      if constraints.all(fn(c) { eval_bool(c, env) }) {
+        return true
+      }
+      y = y + 1
+    }
+    x = x + 1
+  }
+  false
+}
+
+///|
+test "the solver never disagrees with brute force on random 4-bit queries" {
+  // Small signed width makes exhaustive enumeration cheap, and the generated
+  // terms include wrapping, division, modulo, negations and disjunctions —
+  // exactly the rewrites that historically produced wrong Unsat answers.
+  let vars = vars_for([1, 2])
+  let rng = [20261217]
+  let mut sat_n = 0
+  let mut unsat_n = 0
+  let mut unknown_n = 0
+  let mut qi = 0
+  while qi < 160 {
+    let count = 1 + qrand(rng) % 2
+    let constraints : Array[@core.Term] = []
+    let mut ci = 0
+    while ci < count {
+      constraints.push(gen_bool_term(rng, 2))
+      ci = ci + 1
+    }
+    let has_model = brute_has_model(constraints)
+    let (sat, _) = solve(vars, constraints)
+    match sat {
+      @core.Sat::Unsat => {
+        unsat_n = unsat_n + 1
+        assert_false(
+          has_model,
+          msg="solver returned Unsat but a model exists",
+        )
+      }
+      @core.Sat::Sat(model) => {
+        sat_n = sat_n + 1
+        // A variable the query never constrained may be omitted from the model
+        // ("every variable the solver had to decide"), so only check present
+        // assignments.
+        let mut in_range = true
+        match model.get(1) {
+          Some(x) => if x < -8 || x > 7 {
+            in_range = false
+          }
+          None => ()
+        }
+        match model.get(2) {
+          Some(y) => if y < -8 || y > 7 {
+            in_range = false
+          }
+          None => ()
+        }
+        assert_true(in_range)
+        // A variable the query never mentions may be omitted from the model;
+        // fill it with an in-range value before evaluating the original terms.
+        let full = model.copy()
+        if full.get(1) == None {
+          full.set(1, -8)
+        }
+        if full.get(2) == None {
+          full.set(2, -8)
+        }
+        let holds = constraints.all(fn(c) { eval_bool(c, full) })
+        if !holds {
+          let detail =
+            "FAILQ " + qi.to_string() + " (" +
+            constraints.map(term_str).join(" ; ") + ") model=" +
+            model_str(model)
+          println(detail)
+          abort(detail)
+        }
+      }
+      @core.Sat::Unknown(_) => {
+        unknown_n = unknown_n + 1
+      }
+    }
+    qi = qi + 1
+  }
+  assert_true(sat_n > 0, msg="generator produced no satisfiable queries")
+  assert_true(unsat_n > 0, msg="generator produced no unsatisfiable queries")
+  assert_true(unknown_n == 0, msg="solver gave up on a finite 4-bit query")
 }

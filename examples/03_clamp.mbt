@@ -1,4 +1,4 @@
-// EXPECT proven=2 violated=0 undecided=1
+// EXPECT proven=3 violated=0 undecided=0
 // Clamping puts a value back in range, which is what its contract promises.
 fn clamp(x : Int, lo : Int, hi : Int) -> Int {
   if lo <= hi {

@@ -4,19 +4,20 @@
 
 ```
 $ moonprove verify examples/06_loop.mbt
+line 5  invariant on entry  proven
+line 5  invariant preserved  proven
+line 8  assert  proven
 domain: Int parameters lie in [-1073741824, 1073741823]
-
-line 4  invariant on entry  proven
-line 4  invariant preserved  proven
-line 7  assert  proven
 
 3 obligation(s): 3 proven, 0 violated, 0 undecided
 ```
 
 ```
 $ moonprove verify examples/10_bad_assert.mbt
-line 3  assert  violated
-        counterexample: x = 0
+line 4  assert  violated
+        counterexample: x = -1073741824
+domain: Int parameters lie in [-1073741824, 1073741823]
+
 1 obligation(s): 0 proven, 1 violated, 0 undecided
 ```
 
@@ -33,12 +34,12 @@ moonprove 走的是相反的路：每条义务被**否定**，然后问求解器
 | 层 | 包 | 做什么 | 测试 |
 |---|---|---|---|
 | 词汇 | `src/core` | 逻辑项、排序、义务、判决的数据类型 | — |
-| 求解 | `src/solver` | 化简 + Fourier–Motzkin 消元 + 区间反驳 + 边界搜索 | 31 |
+| 求解 | `src/solver` | 化简 + Fourier–Motzkin 消元 + 区间反驳 + 边界搜索 | 32 |
 | 语言 | `src/symir` | 带契约的表面语言的词法与递归下降语法分析 | 通过驱动 |
 | 执行 | `src/explore` | 路径敏感的符号执行，循环用归纳而非展开 | 通过驱动 |
-| 驱动 | `src/verify` | 源码 → 报告 | 16 |
+| 驱动 | `src/verify` | 源码 → 报告 | 34 |
 
-47 个单元测试，10 个语料样例，CLI 与浏览器两条入口共用同一个驱动。
+66 个单元测试（含 4-bit 穷举差分对拍），10 个语料样例，CLI 与浏览器两条入口共用同一个驱动。
 
 ---
 
@@ -63,6 +64,25 @@ moonprove 走的是相反的路：每条义务被**否定**，然后问求解器
 
 另外两个精度修复也值得提：`Fat` 的严格性传播（非严格 + 严格 = 严格，否则 `x ≤ y ∧ y < x` 永远推不出矛盾），以及变量间比较的区间收窄（`lo ≤ hi ≤ 1000` 现在能把 `lo` 也收到 `1000` 以内，这是中点边界证明成立的关键）。
 
+### 2026-12-17 初审驳回整改：三态承诺与求解器再审计
+
+初审指出"循环后的错误断言会被标为已证明，超出支持范围的断言会被静默跳过"。复核确认这两点属实，并顺带查出三处求解器层面的错误证明来源，全部已修复并加回归测试：
+
+1. **循环保持义务在循环体前状态求值** — `invariant` 项在循环入口的 store 里求值后直接用于检查"执行循环体后仍成立"，旧状态本来就假设了它，于是保持义务恒真。修复：对循环体结束后的 store 重新求值 invariant。
+2. **循环体入口未对修改变量做任意化（havoc）** — 保持性只从循环前的具体初值（如 `i = 0`）检查了一次，不是归纳。修复：先收集循环体赋值的变量并替换为新符号，再假设 invariant ∧ 条件，再执行循环体。
+3. **循环退出后沿用循环前 store** — `while i < n invariant i >= 0 { i = i + 1 }` 之后的 `assert i == 0` 曾被"证明"。修复：退出状态同样 havoc 修改变量，重新求值 invariant 与 ¬条件；只有入口与保持义务都被证明时才可假设 invariant，否则把路径标记为 tainted，后续 SAT 反例查询降级为 `unknown`。
+4. **无 invariant 循环只加 ¬条件不 havoc** — 旧代码保留循环前绑定，使循环后的错误断言被当作循环前值证明。修复：havoc 修改变量、保留 ¬条件，并把路径标记 tainted；`assert i >= 0` 这类由 `¬(i < n)` 与 `n : nat` 真正蕴含的断言仍可证明（`examples/07`），依赖循环效果未经证明的断言变成 `unknown`。
+5. **多个 invariant 的违反条件写反** — `¬(I1 ∧ I2)` 曾被写成 `¬I1 ∧ ¬I2`，只有全部 invariant 同时被违反才可满足。修复：对合取整体取反。
+6. **`require` 只检查不假设** — 前置条件未加入函数体入口假设。修复：支持的前置条件同时进入入口路径条件；不支持的 `require`/`ensure` 报 `unknown` 而非仅记入未暴露的 `errors`。
+7. **不支持的表达式导致整条路径被静默丢弃** — `let y = x * x` 或 `assert x * x >= 0` 旧实现直接 `()` 丢掉状态，报告 0 条义务。修复：`eval_expr` 返回 `Value(Term)` / `Unsupported(reason)`；不支持的 `assert`/`require`/`ensure` 生成 `unknown` 义务；不支持的 `let`/赋值绑定为带原因的 tainted 变量；不支持的 `if` 条件同时探索两分支并标记 tainted；不支持的循环 invariant/条件生成 `unknown` 并 havoc。
+8. **求解器除法端点替换不可靠（unsound）** — 旧代码把 `x / 2` 按变量范围端点替换成常量（如 `x ≥ 0` 时替换为 `0`），从而把 `x/2 + 1 < 10`（x=20 时假）错误证明。修复：删除端点替换；把 `clear_division` 推广为对任意右端项的双向等价重写（`a/k < b ⟺ a < b·k` 等）。
+9. **`wrap` 消除的边界 off-by-one** — 区间上界等于 `half` 时 `wrap(half, w) = -half` 并非恒等，旧条件 `high <= half` 在窄位宽下丢掉 wrap 并错误证明。修复：用 Int64 计算真实 `2^(w-1)`，要求 `high < half`；32 位 wrap 的区间范围不再错误地按 `2^30` 收缩。
+10. **Fourier–Motzkin 的 gcd 归一化移动不等式边界** — `2x + 1 < 0` 在常数不被 gcd 整除时仍除以系数变成 `x + 1 < 0`，把可满足查询反驳成不可满足。修复：仅当常数也能整除时才整体约分，否则保持原式。
+11. **边界探测返回越界模型** — 探测候选来自约束常量，可能落在小位宽变量的声明范围之外。修复：候选模型先校验每个变量在 sort 范围内；并加入双变量候选组合，使 `i = 0, n = 1` 这类需要两个变量同时到边界附近的反例可被找到。
+12. **析取（De Morgan 产生的 `Or`）无法证明** — 对合取断言的否定会产生 `Or`，线性消元返回 `Outside`、搜索也无从下手。修复：对顶层析取做带深度上限的 case-split（所有析取支都 Unsat 才 Unsat，任一支 Sat 即 Sat），使 `examples/02`、`examples/03` 的全部断言可证。
+
+新增测试：`src/solver/solve_wbtest.mbt` 增加 160 个确定性随机 4-bit 查询与穷举对拍（覆盖 wrap、除法、取模、否定、析取、条件表达式），断言求解器绝不在有模型时返回 `Unsat`、返回的模型必须满足原约束并落在位宽范围内；`src/verify/wbtest.mbt` 增加 12 个针对上述缺陷的端到端回归。测试总数 66。
+
 ---
 
 ## 符号执行：循环用归纳，不用展开
@@ -73,19 +93,26 @@ moonprove 走的是相反的路：每条义务被**否定**，然后问求解器
 
 ```
 1. 不变式在进入循环时成立
-2. 假设不变式 ∧ 循环条件，执行一次循环体后不变式仍成立
-3. 退出时不变式 ∧ ¬循环条件 可用
+2. 把循环体可能改动的变量替换为任意新符号（havoc），假设 不变式 ∧ 循环条件，
+   在循环体结束后的状态重新求值并证明不变式仍成立
+3. 退出时同样 havoc 这些变量，重新求值 不变式 ∧ ¬循环条件 作为循环后的路径条件
 ```
 
-这是对无限循环的**有限**义务集，也是这个工具能验证循环的唯一原因。没有 `invariant` 的循环不会被悄悄假定，而是报告 `bounded` 并说明原因：
+第 2 步的任意化与第 3 步的 havoc 是可靠的要点：只从循环前的具体初值检查一次保持性不是归纳；退出后保留循环前绑定则会把 `assert i == 0` 这类错误断言当成循环前的 `i = 0` 来"证明"。只有入口与保持义务都被证明时才可在循环后假设 invariant，否则路径被标记为 tainted，后续可满足的反例查询降级为 `unknown`。
+
+这是对无限循环的**有限**义务集，也是这个工具能验证循环的唯一原因。没有 `invariant` 的循环不会被悄悄假定：它报告 `bounded`，havoc 循环体修改变量，并以 `¬c` 继续（tainted 路径）：
 
 ```
 $ moonprove verify examples/07_loop_no_invariant.mbt
-line 3  invariant on entry  bounded: loop has no invariant: an unbounded loop cannot be verified; add `invariant`
-line 8  assert  proven
+line 6  loop invariant  bounded
+        loop has no invariant: an unbounded loop cannot be verified; add `invariant`
+line 9  assert  proven
+domain: Int parameters lie in [-1073741824, 1073741823]
+
+2 obligation(s): 1 proven, 0 violated, 1 undecided
 ```
 
-注意第 8 行仍然被证明了——因为那条断言不依赖循环做了什么。这种"能证的部分照证"比"整段跳过"有用得多。
+第 9 行 `assert i >= 0` 仍然被证明，但理由不是"使用了循环前的 i=0"：循环正常退出意味着 `¬(i < n)` 即 `i >= n`，而 `n : nat` 给出 `n >= 0`，所以 `i >= 0` 对 havocked 的 i 也成立。若把断言换成 `assert i == 0`，则得到 `unknown`（tainted 路径上的模型不作为已确认反例）。这种"能证的部分照证、不能证的明确报 unknown"比"整段跳过"有用得多。
 
 `return` 会**终止路径**：它记录的退出状态供 `ensure` 检查，之后不再继续执行同一分支里的后续语句。这个语义在开发中被写错过一次，症状是 `if x < 0 { return ... }` 之后的断言会在 `x < 0` 的路径上被检查——产生假的反例。
 
@@ -129,7 +156,7 @@ e2e 测试检查的不是"页面能加载"，而是读 DOM 里的计数和反例
 curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
 
 ./dev.sh check                                  # 类型检查，0 warning
-./dev.sh test                                   # 47 个单元测试
+./dev.sh test                                   # 66 个单元测试
 ./dev.sh build --target native --release cmd/main
 
 bin=_build/native/release/build/cmd/main/main.exe
@@ -211,7 +238,7 @@ fn f(n : nat) -> Int {
 
 赛事建议 10,000 有效行。moonprove 是 3,700 行，**低于这个参考值**，但赛事原文明确写"仅作为工程量级参考，评审将综合考虑项目的功能复杂度、工程结构与实现质量，不以代码行数作为重点评价依据"。
 
-这个项目选择用行数换**判定过程的可信度**：一个有 47 个测试、每个判决都能追到具体证明步骤的 3,700 行，比一个 15,000 行但只能模式匹配的检查器更有工程价值。如果评审更看重规模，`../moon-slice`（27,000 有效行、863 测试）是同一作者的另一个项目，可以直接作为规模对照。
+这个项目选择用行数换**判定过程的可信度**：一个有 66 个测试、每个判决都能追到具体证明步骤的约 4,000 行，比一个 15,000 行但只能模式匹配的检查器更有工程价值。如果评审更看重规模，`../moon-slice`（27,000 有效行、863 测试）是同一作者的另一个项目，可以直接作为规模对照。
 
 ## 目录
 

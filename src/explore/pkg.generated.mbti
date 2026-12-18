@@ -13,6 +13,11 @@ pub fn verify_fn(@symir.Fn, Int32) -> FnResult
 // Errors
 
 // Types and methods
+pub(all) enum EvalResult {
+  Value(@core.Term)
+  Unsupported(String)
+}
+
 pub(all) struct FnResult {
   name : String
   goals : Array[GoalDraft]
@@ -30,11 +35,13 @@ pub(all) struct PathState {
   assumes : Array[@core.Term]
   store : Map[String, SymVal]
   mut loops : Int32
+  mut taint : String?
 } derive(@debug.Debug)
 
 pub(all) struct SymVal {
   term : @core.Term
   sort : @core.Sort
+  unknown : String?
 } derive(Eq, @debug.Debug)
 
 // Type aliases

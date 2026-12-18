@@ -342,19 +342,19 @@ fn count_up(n : nat) -> Int {
   assert i >= 0
   return i
 }`,
-  '缺 invariant': `// 没有不变式的循环不可归纳，工具会明说证不出来
+  '缺 invariant': `// 没有不变式的循环不可归纳；循环后依赖被改动变量的断言只会报 unknown
 fn count_up_unchecked(n : nat) -> Int {
   let mut i = 0
   while i < n {
     i = i + 1
   }
-  assert i >= 0
+  assert i == 0
   return i
 }`,
-  '溢出：不能证': `// 32 位下 x + y 会回绕，所以这个断言不能算“成立”
+  '溢出：反例': `// 在分析域顶端 x = y = 1073741823 时 x + y + 2 回绕为负，工具给出反例
 fn unbounded_sum(x : Int, y : Int) -> Int {
   if x > 0 && y > 0 {
-    assert x + y > 0
+    assert x + y + 2 > 0
   }
   return 0
 }`,

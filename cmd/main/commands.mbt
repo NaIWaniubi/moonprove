@@ -12,19 +12,31 @@ fn outcome_tag(outcome : @core.GoalOutcome) -> String {
 }
 
 ///|
-fn outcome_detail(outcome : @core.GoalOutcome) -> String {
+fn outcome_detail(outcome : @core.GoalOutcome, vars : Array[@core.SymVar]) -> String {
   match outcome {
     @core.GoalOutcome::Holds => ""
-    @core.GoalOutcome::Violated(model, _) => render_model(model)
+    @core.GoalOutcome::Violated(model, _) => render_model(model, vars)
     @core.GoalOutcome::Bounded(detail) => detail
     @core.GoalOutcome::Unknown(detail) => detail
   }
 }
 
 ///|
-fn render_model(model : Map[Int32, Int]) -> String {
+fn var_name(vars : Array[@core.SymVar], id : Int32) -> String {
+  for v in vars {
+    if v.id == id {
+      return v.name
+    }
+  }
+  "v" + id.to_string()
+}
+
+///|
+fn render_model(model : Map[Int32, Int], vars : Array[@core.SymVar]) -> String {
   let parts : Array[String] = []
-  model.each(fn(id, value) { parts.push("v" + id.to_string() + "=" + value.to_string()) })
+  model.each(fn(id, value) {
+    parts.push(var_name(vars, id) + " = " + value.to_string())
+  })
   parts.sort()
   "counterexample: " + parts.join(", ")
 }
@@ -58,7 +70,7 @@ fn run_verify(source : String, format : String, width : Int, path : String) -> U
       let line = "line " + r.goal.span.start.line.to_string() +
         "  " + r.goal.label + "  " + outcome_tag(r.outcome)
       println(line)
-      let detail = outcome_detail(r.outcome)
+      let detail = outcome_detail(r.outcome, report.vars)
       if detail != "" {
         println("        " + detail)
       }
@@ -129,7 +141,7 @@ fn run_explain(source : String) -> Unit {
       @core.GoalOutcome::Holds =>
         println("  proven: the negation of the goal is unsatisfiable")
       @core.GoalOutcome::Violated(model, steps) => {
-        println("  violated: " + render_model(model))
+        println("  violated: " + render_model(model, report.vars))
         for s in steps {
           println("    [" + s.kind + "] " + s.detail)
         }

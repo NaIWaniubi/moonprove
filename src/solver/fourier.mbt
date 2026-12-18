@@ -221,10 +221,20 @@ fn flatten(t : @core.Term, out : Array[@core.Term]) -> Unit {
 ///|
 /// Divide through by the greatest common divisor so coefficients stay small and
 /// two constraints on the same variable can be compared.
+///
+/// This is an equivalence over the integers only when the constant divides by
+/// the gcd exactly as well. If it does not, dividing just the coefficients moves
+/// the boundary of the constraint: `2x + 1 < 0` (x <= -1) would become
+/// `x + 1 < 0` (x <= -2), turning a satisfiable query into a refutation. In that
+/// case leave the constraint untouched; keeping a larger coefficient is always
+/// sound, losing a contradiction merely means falling through to search.
 fn normalize(c : LCon) -> LCon {
   let mut g = 0
   c.lin.coeffs.each(fn(_id, coef) { g = gcd(g, if coef < 0 { 0 - coef } else { coef }) })
   if g <= 1 {
+    return c
+  }
+  if c.lin.constant % g != 0 {
     return c
   }
   ignore_div(c, g)
@@ -234,9 +244,7 @@ fn normalize(c : LCon) -> LCon {
 fn ignore_div(c : LCon, g : Int) -> LCon {
   let coeffs : Map[Int32, Int] = Map([])
   c.lin.coeffs.each(fn(id, coef) { coeffs.set(id, coef / g) })
-  // The constant is divided too only when it divides exactly; otherwise keep it,
-  // which is the conservative direction.
-  let constant = if c.lin.constant % g == 0 { c.lin.constant / g } else { c.lin.constant }
+  let constant = c.lin.constant / g
   { lin: { coeffs, constant }, rel: c.rel }
 }
 

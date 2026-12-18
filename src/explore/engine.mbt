@@ -18,6 +18,10 @@
 pub(all) struct SymVal {
   term : @core.Term
   sort : @core.Sort
+  /// `Some(reason)` when the value was produced by an expression outside the
+  /// supported logic. Such a value may not be used to claim anything; every
+  /// obligation that depends on it becomes `unknown`.
+  unknown : String?
 } derive(Debug, Eq)
 
 ///|
@@ -29,6 +33,11 @@ pub(all) struct PathState {
   store : Map[String, SymVal]
   /// How many `while` loops this path has entered; used for loop obligations.
   mut loops : Int
+  /// `Some(reason)` when the path lost information (an unsupported branch
+  /// condition, an earlier undecided assertion, an unproved loop invariant).
+  /// A satisfiable counterexample query on a tainted path is reported as
+  /// `unknown`, never as `violated`, because the model may not be reachable.
+  mut taint : String?
 } derive(Debug)
 
 ///|
@@ -54,13 +63,12 @@ pub(all) struct GoalDraft {
 ///|
 /// The symbolic state machine for one function.
 priv struct Engine {
+  /// Analytical integer width of the program under verification.
+  width : Int
   /// Fresh variable supply, shared across the function's paths so ids are unique
   /// within the report.
   next_var : Array[@core.SymVar]
   next_id : Array[Int32]
-  /// Functions already verified, available to call.
-  callees : Map[String, Array[FnResult]]
-  errors : Array[String]
   /// Total paths explored across all obligations.
   paths : Array[Int]
   truncated : Array[Int]
@@ -82,10 +90,9 @@ priv struct Engine {
 pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
   let vars : Array[@core.SymVar] = []
   let engine : Engine = {
+    width,
     next_var: vars,
     next_id: [1],
-    callees: Map([]),
-    errors: [],
     paths: [0],
     truncated: [0],
     last_goals: [],
@@ -105,6 +112,7 @@ pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
     entry.set(param.name, {
       term: @core.Term::Var(id),
       sort,
+      unknown: None,
     })
   }
   // The `nat` assumption is part of the specification of the parameter, not a
@@ -133,23 +141,42 @@ pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
       None => ()
     }
   }
-  // Preconditions must hold on entry. Each becomes a goal over all inputs.
+  // Preconditions must hold on entry. Each becomes a goal over all inputs, and
+  // every supported precondition is also assumed by the body (a contract is an
+  // assumption for the callee as well as an obligation for the caller). An
+  // unsupported precondition is reported as `unknown`, never dropped.
+  let req_terms : Array[@core.Term] = []
   for req in fn_.requires {
     match eval_expr(engine, req, entry) {
-      None => engine.errors.push("unsupported expression in `require`")
-      Some(cond) => {
+      Unsupported(reason) => {
+        goals.push({
+          goal: @core.Goal::{
+            label: "require",
+            span: span_at(expr_line(req)),
+            assumptions: env_assumes.copy(),
+            conclusion: @core.Term::True,
+          },
+          vars: engine.next_var.copy(),
+          outcome: @core.GoalOutcome::Unknown(
+            "unsupported require expression: " + reason,
+          ),
+          paths: 1,
+        })
+      }
+      Value(cond) => {
+        req_terms.push(cond)
         let violation = env_assumes.copy()
         violation.push(@core.Term::Not(cond))
         let (sat, trace) = @solver.solve(engine.next_var.copy(), violation)
         goals.push({
           goal: @core.Goal::{
             label: "require",
-            span: span_at(req_line(req)),
+            span: span_at(expr_line(req)),
             assumptions: env_assumes.copy(),
             conclusion: cond,
           },
           vars: engine.next_var.copy(),
-          outcome: outcome_of(sat, trace),
+          outcome: outcome_of(sat, trace, None),
           paths: 1,
         })
       }
@@ -157,7 +184,16 @@ pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
   }
   // Walk the body from the entry state, collecting assertions and the return
   // value per path.
-  let start : PathState = { assumes: env_assumes.copy(), store: entry, loops: 0 }
+  let start_assumes = env_assumes.copy()
+  for t in req_terms {
+    start_assumes.push(t)
+  }
+  let start : PathState = {
+    assumes: start_assumes,
+    store: entry,
+    loops: 0,
+    taint: None,
+  }
   let ends = exec_block(engine, fn_.body, [start], width)
   // A function with no explicit `return` exits at the end of its body, so those
   // paths count as exits too.
@@ -169,8 +205,22 @@ pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
   for ens in fn_.ensures {
     for end_state in exit_states {
       match eval_expr(engine, ens, end_state.store) {
-        None => engine.errors.push("unsupported expression in `ensure`")
-        Some(cond) => {
+        Unsupported(reason) => {
+          goals.push({
+            goal: @core.Goal::{
+              label: "ensure",
+              span: span_at(expr_line(ens)),
+              assumptions: end_state.assumes.copy(),
+              conclusion: @core.Term::True,
+            },
+            vars: engine.next_var.copy(),
+            outcome: @core.GoalOutcome::Unknown(
+              "unsupported ensure expression: " + reason,
+            ),
+            paths: 1,
+          })
+        }
+        Value(cond) => {
           let violation = end_state.assumes.copy()
           violation.push(@core.Term::Not(cond))
           let (sat, trace) = @solver.solve(engine.next_var.copy(), violation)
@@ -182,7 +232,7 @@ pub fn verify_fn(fn_ : @symir.Fn, width : Int) -> FnResult {
               conclusion: cond,
             },
             vars: engine.next_var.copy(),
-            outcome: outcome_of(sat, trace),
+            outcome: outcome_of(sat, trace, end_state.taint),
             paths: 1,
           })
         }
@@ -213,8 +263,7 @@ fn exec_block(
   for stmt in stmts {
     states = exec_stmt(engine, stmt, states, width)
     if states.length() == 0 {
-      // Every path diverged (returned or became infeasible): nothing after this
-      // statement can run.
+      // Every path diverged (returned): nothing after this statement can run.
       return states
     }
   }
@@ -232,12 +281,22 @@ fn exec_stmt(
     @symir.Stmt::Let(let_) => {
       let out : Array[PathState] = []
       for state in incoming {
+        let next = copy_state(state)
+        let sort = infer_sort(let_.value, state.store, width)
         match eval_expr(engine, let_.value, state.store) {
-          None => ()
-          Some(term) => {
-            let next = copy_state(state)
-            let sort = infer_sort(let_.value, state.store, width)
-            next.store.set(let_.name, { term, sort })
+          Value(term) => {
+            next.store.set(let_.name, { term, sort, unknown: None })
+            out.push(next)
+          }
+          Unsupported(reason) => {
+            // Keep the path alive with a tainted binding: any later obligation
+            // that reads this variable becomes `unknown`, never silently absent.
+            let id = fresh(engine, let_.name, sort)
+            next.store.set(let_.name, {
+              term: @core.Term::Var(id),
+              sort,
+              unknown: Some(reason),
+            })
             out.push(next)
           }
         }
@@ -247,12 +306,23 @@ fn exec_stmt(
     @symir.Stmt::Assign(assign) => {
       let out : Array[PathState] = []
       for state in incoming {
+        let next = copy_state(state)
+        let sort = match state.store.get(assign.name) {
+          Some(value) => value.sort
+          None => infer_sort(assign.value, state.store, width)
+        }
         match eval_expr(engine, assign.value, state.store) {
-          None => ()
-          Some(term) => {
-            let next = copy_state(state)
-            let sort = infer_sort(assign.value, state.store, width)
-            next.store.set(assign.name, { term, sort })
+          Value(term) => {
+            next.store.set(assign.name, { term, sort, unknown: None })
+            out.push(next)
+          }
+          Unsupported(reason) => {
+            let id = fresh(engine, assign.name, sort)
+            next.store.set(assign.name, {
+              term: @core.Term::Var(id),
+              sort,
+              unknown: Some(reason),
+            })
             out.push(next)
           }
         }
@@ -264,12 +334,31 @@ fn exec_stmt(
       for state in incoming {
         engine.paths[0] = engine.paths[0] + 1
         match eval_expr(engine, if_.cond, state.store) {
-          None => ()
-          Some(cond) => {
+          Value(cond) => {
             let then_state = copy_state(state)
             then_state.assumes.push(cond)
             let else_state = copy_state(state)
             else_state.assumes.push(@core.Term::Not(cond))
+            let then_out = exec_block(engine, if_.then_, [then_state], width)
+            let else_out = exec_block(engine, if_.else_, [else_state], width)
+            for s in then_out {
+              out.push(s)
+            }
+            for s in else_out {
+              out.push(s)
+            }
+          }
+          Unsupported(reason) => {
+            // We cannot evaluate the branch condition, so both branches are
+            // explored without assuming either outcome and the states are
+            // marked tainted. Obligations inside are still visited (never
+            // silently skipped); proofs that do not rely on the condition stay
+            // valid, counterexamples become `unknown`.
+            let note = "if condition is outside the supported logic: " + reason
+            let then_state = copy_state(state)
+            add_taint(then_state, note)
+            let else_state = copy_state(state)
+            add_taint(else_state, note)
             let then_out = exec_block(engine, if_.then_, [then_state], width)
             let else_out = exec_block(engine, if_.else_, [else_state], width)
             for s in then_out {
@@ -291,8 +380,7 @@ fn exec_stmt(
       // ended".
       for state in incoming {
         match eval_expr(engine, ret.value, state.store) {
-          None => ()
-          Some(term) => {
+          Value(term) => {
             // A return ends the path: freeze its exit value in a synthetic
             // variable so a postcondition can name it.
             let next = copy_state(state)
@@ -300,8 +388,21 @@ fn exec_stmt(
             next.store.set("return_val", {
               term: @core.Term::Var(id),
               sort: @core.Sort::Int(width),
+              unknown: None,
             })
             next.assumes.push(@core.Term::Eq(@core.Term::Var(id), term))
+            engine.exits.push(next)
+          }
+          Unsupported(reason) => {
+            let next = copy_state(state)
+            let id = fresh(engine, "return", @core.Sort::Int(width))
+            let note = "return value is outside the supported logic: " + reason
+            next.store.set("return_val", {
+              term: @core.Term::Var(id),
+              sort: @core.Sort::Int(width),
+              unknown: Some(reason),
+            })
+            add_taint(next, note)
             engine.exits.push(next)
           }
         }
@@ -314,8 +415,31 @@ fn exec_stmt(
       for state in incoming {
         engine.paths[0] = engine.paths[0] + 1
         match eval_expr(engine, assert_.cond, state.store) {
-          None => ()
-          Some(cond) => {
+          Unsupported(reason) => {
+            // An assertion outside the supported logic is an undecided
+            // obligation, not a skipped one. Do not assume it holds, and mark
+            // later obligations on this path tainted.
+            engine.last_goals.push({
+              goal: @core.Goal::{
+                label: "assert",
+                span: span_at(assert_.line),
+                assumptions: state.assumes.copy(),
+                conclusion: @core.Term::True,
+              },
+              vars: engine.next_var.copy(),
+              outcome: @core.GoalOutcome::Unknown(
+                "unsupported assertion: " + reason,
+              ),
+              paths: engine.paths[0],
+            })
+            let next = copy_state(state)
+            add_taint(
+              next,
+              "an earlier assertion is outside the supported logic: " + reason,
+            )
+            out.push(next)
+          }
+          Value(cond) => {
             // Build the violation query: the path holds and the assertion does
             // not. `Unsat` for it is the proof.
             let violation : Array[@core.Term] = []
@@ -324,14 +448,7 @@ fn exec_stmt(
             }
             violation.push(@core.Term::Not(cond))
             let (sat, trace) = @solver.solve(engine.next_var.copy(), violation)
-            ignore(trace)
-            let outcome = match sat {
-              @core.Sat::Unsat => @core.GoalOutcome::Holds
-              @core.Sat::Sat(model) =>
-                @core.GoalOutcome::Violated(model, trace.steps)
-              @core.Sat::Unknown(reason) =>
-                @core.GoalOutcome::Unknown(reason)
-            }
+            let outcome = outcome_of(sat, trace, state.taint)
             engine.last_goals.push({
               goal: @core.Goal::{
                 label: "assert",
@@ -352,9 +469,7 @@ fn exec_stmt(
       }
       out
     }
-    @symir.Stmt::Call(call) => {
-      exec_call(engine, call, incoming, width)
-    }
+    @symir.Stmt::Call(call) => exec_call(engine, call, incoming, width)
   }
 }
 
@@ -364,12 +479,22 @@ fn exec_stmt(
 /// The obligations are the three a reader of Hoare logic expects:
 ///
 ///   1. the invariant holds when the loop is entered;
-///   2. assuming the invariant and the condition, executing the body re-establishes
-///      the invariant;
-///   3. the invariant and the negated condition are available on exit.
+///   2. for an *arbitrary* state satisfying the invariant and the condition
+///      (loop-modified variables are replaced by fresh symbols first),
+///      executing the body re-establishes the invariant;
+///   3. after the loop, the invariant and the negated condition hold for fresh
+///      symbols standing for whatever the loop left behind.
 ///
-/// A loop with no invariant cannot be verified and is reported as such, never
-/// silently assumed.
+/// Step 2 is why the body entry state is havoced before the invariant is
+/// assumed: checking preservation only from the loop's initial values would be
+/// a one-step unrolling, not induction. Step 3 is why the exit state is havoced
+/// and re-assumes the invariant: keeping the pre-loop values is how an assertion
+/// like `i == 0` after `while i < n { i = i + 1 }` used to be "proved".
+///
+/// A loop with no invariant cannot be verified; it is reported as `bounded`,
+/// its modified variables are havoced and tainted, and every later obligation
+/// that depends on them becomes `unknown` rather than being proved from stale
+/// pre-loop values.
 fn exec_while(
   engine : Engine,
   while_ : @symir.WhileStmt,
@@ -377,24 +502,11 @@ fn exec_while(
   width : Int,
 ) -> Array[PathState] {
   let out : Array[PathState] = []
+  let assigned : Array[String] = []
+  collect_assigned(while_.body, assigned)
   for state in incoming {
     engine.paths[0] = engine.paths[0] + 1
-    let invariant_terms : Array[@core.Term] = []
-    let mut invariant_ok = true
-    for inv in while_.invariants {
-      match eval_expr(engine, inv, state.store) {
-        None => invariant_ok = false
-        Some(t) => invariant_terms.push(t)
-      }
-    }
-    let cond = match eval_expr(engine, while_.cond, state.store) {
-      None => {
-        invariant_ok = false
-        @core.Term::False
-      }
-      Some(c) => c
-    }
-    if !invariant_ok || invariant_terms.length() == 0 {
+    if while_.invariants.length() == 0 {
       engine.last_goals.push({
         goal: @core.Goal::{
           label: "loop invariant",
@@ -408,111 +520,288 @@ fn exec_while(
         ),
         paths: engine.paths[0],
       })
-      // The path continues past the loop with the loop's effects unknown, which
-      // is the conservative direction: a later assertion must prove itself
-      // without assuming anything the loop did.
-      let next = copy_state(state)
-      next.assumes.push(@core.Term::Not(cond))
+      let next = havoc_state(engine, state, assigned)
+      add_taint(
+        next,
+        "loop has no invariant: the effect of the loop on modified variables is unknown",
+      )
+      // On normal exit the condition is false for the havoced state. Assuming
+      // its negation is sound for every terminating execution, and the taint
+      // keeps downstream counterexamples honest.
+      match eval_expr(engine, while_.cond, next.store) {
+        Value(c) => next.assumes.push(@core.Term::Not(c))
+        Unsupported(reason) =>
+          add_taint(
+            next,
+            "loop condition is outside the supported logic: " + reason,
+          )
+      }
       out.push(next)
       continue
     }
-    // (1) The invariant holds on entry.
-    let entry_violation : Array[@core.Term] = []
-    for a in state.assumes {
-      entry_violation.push(a)
-    }
-    for t in invariant_terms {
-      entry_violation.push(@core.Term::Not(t))
-    }
-    let (entry_sat, entry_trace) = @solver.solve(engine.next_var.copy(), entry_violation)
-    engine.last_goals.push({
-      goal: @core.Goal::{
-        label: "invariant on entry",
-        span: span_at(while_.line),
-        assumptions: state.assumes.copy(),
-        conclusion: conjunct(invariant_terms),
-      },
-      vars: engine.next_var.copy(),
-      outcome: outcome_of(entry_sat, entry_trace),
-      paths: engine.paths[0],
-    })
-    // (2) The body preserves it, starting from an arbitrary state that satisfies
-    // the invariant and the condition.
-    let body_entry = copy_state(state)
-    for t in invariant_terms {
-      body_entry.assumes.push(t)
-    }
-    body_entry.assumes.push(cond)
-    body_entry.loops = body_entry.loops + 1
-    let body_exits = exec_block(engine, while_.body, [body_entry], width)
-    for exit_state in body_exits {
-      let preservation_violation : Array[@core.Term] = []
-      for a in exit_state.assumes {
-        preservation_violation.push(a)
+    // Evaluate the invariants and the condition in the entry state first.
+    let (entry_inv, entry_inv_err) = eval_invariants(
+      engine,
+      while_.invariants,
+      state.store,
+    )
+    match (entry_inv_err, eval_expr(engine, while_.cond, state.store)) {
+      (None, Value(_)) => {
+        // (1) The invariant holds on entry.
+        let entry_violation : Array[@core.Term] = []
+        for a in state.assumes {
+          entry_violation.push(a)
+        }
+        entry_violation.push(@core.Term::Not(conjunct(entry_inv)))
+        let (entry_sat, entry_trace) = @solver.solve(
+          engine.next_var.copy(),
+          entry_violation,
+        )
+        let entry_outcome = outcome_of(entry_sat, entry_trace, state.taint)
+        let mut invariant_proved = match entry_outcome {
+          @core.GoalOutcome::Holds => true
+          _ => false
+        }
+        engine.last_goals.push({
+          goal: @core.Goal::{
+            label: "invariant on entry",
+            span: span_at(while_.line),
+            assumptions: state.assumes.copy(),
+            conclusion: conjunct(entry_inv),
+          },
+          vars: engine.next_var.copy(),
+          outcome: entry_outcome,
+          paths: engine.paths[0],
+        })
+        // (2) Preservation: start from an arbitrary state satisfying the
+        // invariant and the condition. Replace every variable the body can
+        // modify with a fresh symbol, then re-evaluate the invariant and the
+        // condition in that havoced store.
+        let body_entry = havoc_state(engine, state, assigned)
+        let (arb_inv, arb_inv_err) = eval_invariants(
+          engine,
+          while_.invariants,
+          body_entry.store,
+        )
+        match (arb_inv_err, eval_expr(engine, while_.cond, body_entry.store)) {
+          (None, Value(arb_cond)) => {
+            for t in arb_inv {
+              body_entry.assumes.push(t)
+            }
+            body_entry.assumes.push(arb_cond)
+            body_entry.loops = body_entry.loops + 1
+            let body_exits = exec_block(engine, while_.body, [body_entry], width)
+            for exit_state in body_exits {
+              // The invariant must be re-evaluated in the state *after* the
+              // body: the pre-body term mentions the old symbols and was
+              // already assumed, which proved preservation vacuously.
+              let (post_inv, post_inv_err) = eval_invariants(
+                engine,
+                while_.invariants,
+                exit_state.store,
+              )
+              match post_inv_err {
+                None => {
+                  let pviol : Array[@core.Term] = []
+                  for a in exit_state.assumes {
+                    pviol.push(a)
+                  }
+                  pviol.push(@core.Term::Not(conjunct(post_inv)))
+                  let (psat, ptrace) = @solver.solve(
+                    engine.next_var.copy(),
+                    pviol,
+                  )
+                  let poutcome = outcome_of(psat, ptrace, exit_state.taint)
+                  match poutcome {
+                    @core.GoalOutcome::Holds => ()
+                    _ => invariant_proved = false
+                  }
+                  engine.last_goals.push({
+                    goal: @core.Goal::{
+                      label: "invariant preserved",
+                      span: span_at(while_.line),
+                      assumptions: exit_state.assumes.copy(),
+                      conclusion: conjunct(post_inv),
+                    },
+                    vars: engine.next_var.copy(),
+                    outcome: poutcome,
+                    paths: engine.paths[0],
+                  })
+                }
+                Some(reason) => {
+                  invariant_proved = false
+                  engine.last_goals.push({
+                    goal: @core.Goal::{
+                      label: "invariant preserved",
+                      span: span_at(while_.line),
+                      assumptions: exit_state.assumes.copy(),
+                      conclusion: @core.Term::True,
+                    },
+                    vars: engine.next_var.copy(),
+                    outcome: @core.GoalOutcome::Unknown(
+                      "unsupported loop invariant expression: " + reason,
+                    ),
+                    paths: engine.paths[0],
+                  })
+                }
+              }
+            }
+            // (3) After the loop: havoc the modified variables and assume the
+            // invariant and the negated condition in the fresh state, but only
+            // when both induction obligations were actually proved.
+            let after = havoc_state(engine, state, assigned)
+            let (after_inv, after_inv_err) = eval_invariants(
+              engine,
+              while_.invariants,
+              after.store,
+            )
+            match after_inv_err {
+              None =>
+                if invariant_proved {
+                  for t in after_inv {
+                    after.assumes.push(t)
+                  }
+                } else {
+                  add_taint(
+                    after,
+                    "loop invariant was not proved; the post-loop state is over-approximated",
+                  )
+                }
+              Some(reason) =>
+                add_taint(
+                  after,
+                  "loop invariant is outside the supported logic: " + reason,
+                )
+            }
+            match eval_expr(engine, while_.cond, after.store) {
+              Value(c) => after.assumes.push(@core.Term::Not(c))
+              Unsupported(reason) =>
+                add_taint(
+                  after,
+                  "loop condition is outside the supported logic: " + reason,
+                )
+            }
+            out.push(after)
+          }
+          (inv_err, cond_res) => {
+            let reason = match inv_err {
+              Some(r) => "unsupported loop invariant expression: " + r
+              None =>
+                match cond_res {
+                  Unsupported(r) => "unsupported loop condition: " + r
+                  Value(_) => "unsupported loop"
+                }
+            }
+            invariant_proved = false
+            engine.last_goals.push({
+              goal: @core.Goal::{
+                label: "invariant preserved",
+                span: span_at(while_.line),
+                assumptions: body_entry.assumes.copy(),
+                conclusion: @core.Term::True,
+              },
+              vars: engine.next_var.copy(),
+              outcome: @core.GoalOutcome::Unknown(reason),
+              paths: engine.paths[0],
+            })
+            let after = havoc_state(engine, state, assigned)
+            add_taint(after, reason)
+            match eval_expr(engine, while_.cond, after.store) {
+              Value(c) => after.assumes.push(@core.Term::Not(c))
+              Unsupported(_) => ()
+            }
+            out.push(after)
+          }
+        }
       }
-      for t in invariant_terms {
-        preservation_violation.push(@core.Term::Not(t))
+      (inv_err, cond_res) => {
+        let reason = match inv_err {
+          Some(r) => "unsupported loop invariant expression: " + r
+          None =>
+            match cond_res {
+              Unsupported(r) => "unsupported loop condition: " + r
+              Value(_) => "unsupported loop"
+            }
+        }
+        engine.last_goals.push({
+          goal: @core.Goal::{
+            label: "loop invariant",
+            span: span_at(while_.line),
+            assumptions: state.assumes.copy(),
+            conclusion: @core.Term::True,
+          },
+          vars: engine.next_var.copy(),
+          outcome: @core.GoalOutcome::Unknown(reason),
+          paths: engine.paths[0],
+        })
+        let after = havoc_state(engine, state, assigned)
+        add_taint(after, reason)
+        match eval_expr(engine, while_.cond, after.store) {
+          Value(c) => after.assumes.push(@core.Term::Not(c))
+          Unsupported(_) => ()
+        }
+        out.push(after)
       }
-      let (sat, trace) = @solver.solve(engine.next_var.copy(), preservation_violation)
-      engine.last_goals.push({
-        goal: @core.Goal::{
-          label: "invariant preserved",
-          span: span_at(while_.line),
-          assumptions: exit_state.assumes.copy(),
-          conclusion: conjunct(invariant_terms),
-        },
-        vars: engine.next_var.copy(),
-        outcome: outcome_of(sat, trace),
-        paths: engine.paths[0],
-      })
     }
-    // (3) On exit the invariant holds and the condition is false.
-    let exit_state = copy_state(state)
-    for t in invariant_terms {
-      exit_state.assumes.push(t)
-    }
-    exit_state.assumes.push(@core.Term::Not(cond))
-    out.push(exit_state)
   }
   out
 }
 
 ///|
+/// Execute a call statement.
+///
+/// The surface language has no globals and passes arguments by value, so a call
+/// statement cannot change any local variable of the caller. Every function in
+/// the file is verified on its own, which is where its assertions are checked.
 fn exec_call(
-  engine : Engine,
+  _engine : Engine,
   call : @symir.CallStmt,
   incoming : Array[PathState],
   _width : Int,
 ) -> Array[PathState] {
+  let _ = call.name
   let out : Array[PathState] = []
   for state in incoming {
-    match engine.callees.get(call.name) {
-      None =>
-        // A call to something outside the verified set has unknown effects. The
-        // remaining path keeps its assumptions; nothing is invented about the
-        // callee, and a later assertion has to prove itself without help.
-        out.push(copy_state(state))
-      Some(results) => {
-        // Inline the callee's postconditions as assumptions, which is the same
-        // contract a reader would use.
-        let next = copy_state(state)
-        for callee in results {
-          for draft in callee.goals {
-            next.assumes.push(draft.goal.conclusion)
-          }
-        }
-        out.push(next)
-      }
-    }
+    out.push(copy_state(state))
   }
   out
 }
 
 ///|
-fn outcome_of(sat : @core.Sat, trace : @solver.Trace) -> @core.GoalOutcome {
+fn eval_invariants(
+  engine : Engine,
+  invariants : Array[@symir.Expr],
+  store : Map[String, SymVal],
+) -> (Array[@core.Term], String?) {
+  let terms : Array[@core.Term] = []
+  for inv in invariants {
+    match eval_expr(engine, inv, store) {
+      Value(t) => terms.push(t)
+      Unsupported(reason) => return (terms, Some(reason))
+    }
+  }
+  (terms, None)
+}
+
+///|
+fn outcome_of(
+  sat : @core.Sat,
+  trace : @solver.Trace,
+  taint : String?,
+) -> @core.GoalOutcome {
   match sat {
+    // A proof under weaker assumptions is still a proof: missing path
+    // information can only make the check stricter.
     @core.Sat::Unsat => @core.GoalOutcome::Holds
-    @core.Sat::Sat(model) => @core.GoalOutcome::Violated(model, trace.steps)
+    @core.Sat::Sat(model) =>
+      match taint {
+        None => @core.GoalOutcome::Violated(model, trace.steps)
+        Some(reason) =>
+          @core.GoalOutcome::Unknown(
+            "counterexample could not be confirmed because the path is tainted: " +
+            reason,
+          )
+      }
     @core.Sat::Unknown(reason) => @core.GoalOutcome::Unknown(reason)
   }
 }
@@ -536,7 +825,80 @@ fn fresh(engine : Engine, name : String, sort : @core.Sort) -> Int32 {
 
 ///|
 fn copy_state(state : PathState) -> PathState {
-  { assumes: state.assumes.copy(), store: state.store.copy(), loops: state.loops }
+  {
+    assumes: state.assumes.copy(),
+    store: state.store.copy(),
+    loops: state.loops,
+    taint: state.taint,
+  }
+}
+
+///|
+fn add_taint(state : PathState, reason : String) -> Unit {
+  match state.taint {
+    None => state.taint = Some(reason)
+    Some(existing) =>
+      if !existing.contains(reason) {
+        state.taint = Some(existing + "; " + reason)
+      }
+  }
+}
+
+///|
+/// Collect every variable assigned anywhere in a statement list, including
+/// nested branches and loops. These are the variables a `while` loop can modify
+/// and therefore the ones it must havoc.
+fn collect_assigned(stmts : Array[@symir.Stmt], out : Array[String]) -> Unit {
+  for stmt in stmts {
+    match stmt {
+      @symir.Stmt::Assign(assign) =>
+        if !contains_str(out, assign.name) {
+          out.push(assign.name)
+        }
+      @symir.Stmt::If(if_) => {
+        collect_assigned(if_.then_, out)
+        collect_assigned(if_.else_, out)
+      }
+      @symir.Stmt::While(while_) => collect_assigned(while_.body, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn contains_str(items : Array[String], needle : String) -> Bool {
+  for item in items {
+    if item == needle {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Replace every listed variable's binding with a fresh unconstrained symbol of
+/// the same sort. This is the standard havoc step: the loop may leave any value
+/// consistent with whatever is assumed afterwards.
+fn havoc_state(
+  engine : Engine,
+  state : PathState,
+  names : Array[String],
+) -> PathState {
+  let next = copy_state(state)
+  for name in names {
+    match state.store.get(name) {
+      Some(value) => {
+        let id = fresh(engine, name, value.sort)
+        next.store.set(name, {
+          term: @core.Term::Var(id),
+          sort: value.sort,
+          unknown: None,
+        })
+      }
+      None => ()
+    }
+  }
+  next
 }
 
 ///|
@@ -545,11 +907,6 @@ fn span_at(line : Int32) -> @core.Span {
     start: { line, col: 1 },
     end: { line, col: 2 },
   }
-}
-
-///|
-fn req_line(expr : @symir.Expr) -> Int32 {
-  expr_line(expr)
 }
 
 ///|
