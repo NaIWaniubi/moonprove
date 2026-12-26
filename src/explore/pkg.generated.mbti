@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "NaIWaniubi/moonprove/src/explore"
 
 import {
@@ -18,31 +18,35 @@ pub(all) enum EvalResult {
   Unsupported(String)
 }
 
+#derive(@debug.Debug)
 pub(all) struct FnResult {
   name : String
   goals : Array[GoalDraft]
   truncated : Int32
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct GoalDraft {
   goal : @core.Goal
   vars : Array[@core.SymVar]
   outcome : @core.GoalOutcome
   paths : Int32
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct PathState {
   assumes : Array[@core.Term]
   store : Map[String, SymVal]
   mut loops : Int32
   mut taint : String?
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SymVal {
   term : @core.Term
   sort : @core.Sort
   unknown : String?
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

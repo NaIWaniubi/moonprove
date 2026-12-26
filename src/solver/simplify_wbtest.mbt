@@ -83,12 +83,17 @@ test "conditional folding preserves meaning" {
 }
 
 ///|
-test "euclidean division has the documented sign" {
-  assert_eq(euclid_div(7, 3), 2)
-  assert_eq(euclid_div(0 - 7, 3), 0 - 3)
-  assert_eq(euclid_mod(7, 3), 1)
-  assert_eq(euclid_mod(0 - 7, 3), 2)
-  assert_eq(euclid_mod(6, 3), 0)
+test "truncating division matches MoonBit's documented sign" {
+  // MoonBit `/` truncates toward zero and `%` takes the dividend's sign.
+  assert_eq(trunc_div(7, 3), 2)
+  assert_eq(trunc_div(0 - 7, 3), 0 - 2)
+  assert_eq(trunc_div(0 - 1, 2), 0)
+  assert_eq(trunc_div(7, 0 - 2), 0 - 3)
+  assert_eq(trunc_mod(7, 3), 1)
+  assert_eq(trunc_mod(0 - 7, 3), 0 - 1)
+  assert_eq(trunc_mod(0 - 1, 2), 0 - 1)
+  assert_eq(trunc_mod(7, 0 - 2), 1)
+  assert_eq(trunc_mod(6, 3), 0)
 }
 
 ///|

@@ -55,13 +55,13 @@ pub(all) enum Term {
   /// `a * k`, `k` a literal. Non-linear multiplication is deliberately absent:
   /// a solver that claimed to handle it would be lying.
   MulLit(Term, Int)
-  /// `a / k`, Euclidean, `k > 0`.
+  /// `a / k`, truncating toward zero (MoonBit semantics), `k > 0`.
   DivLit(Term, Int)
-  /// `a mod k`, `k > 0`.
+  /// `a % k`, truncating, sign of `a` (MoonBit semantics), `k > 0`.
   ModLit(Term, Int)
-  /// Signed division of two terms, defined only when the divisor is non-zero.
+  /// Division of two terms, truncating toward zero, defined only when the divisor is non-zero.
   Div(Term, Term)
-  /// Signed remainder of two terms, defined only when the divisor is non-zero.
+  /// Remainder of two terms, sign of the dividend, defined only when the divisor is non-zero.
   Rem(Term, Term)
   /// Unary minus.
   Neg(Term)

@@ -64,14 +64,14 @@ pub fn simplify_with(
     DivLit(a, k) => {
       let x = simplify_with(a, sorts)
       match x {
-        Lit(m) => lit(euclid_div(m, k))
+        Lit(m) => lit(trunc_div(m, k))
         _ => if k == 1 { x } else { DivLit(x, k) }
       }
     }
     ModLit(a, k) => {
       let x = simplify_with(a, sorts)
       match x {
-        Lit(m) => lit(euclid_mod(m, k))
+        Lit(m) => lit(trunc_mod(m, k))
         _ =>
           if k == 1 {
             Lit(0)
@@ -84,7 +84,7 @@ pub fn simplify_with(
       let x = simplify_with(a, sorts)
       let y = simplify_with(b, sorts)
       match (x, y) {
-        (Lit(m), Lit(n)) => if n == 0 { Lit(0) } else { lit(euclid_div(m, n)) }
+        (Lit(m), Lit(n)) => if n == 0 { Lit(0) } else { lit(trunc_div(m, n)) }
         (_, Lit(1)) => x
         (_, _) => Div(x, y)
       }
@@ -93,7 +93,7 @@ pub fn simplify_with(
       let x = simplify_with(a, sorts)
       let y = simplify_with(b, sorts)
       match (x, y) {
-        (Lit(m), Lit(n)) => if n == 0 { Lit(0) } else { lit(euclid_mod(m, n)) }
+        (Lit(m), Lit(n)) => if n == 0 { Lit(0) } else { lit(trunc_mod(m, n)) }
         (_, Lit(1)) => Lit(0)
         (_, _) => Rem(x, y)
       }
@@ -231,36 +231,27 @@ fn lit(n : Int) -> @core.Term {
 }
 
 ///|
-/// Euclidean division: rounds toward negative infinity, so the remainder is
-/// always non-negative. This is the semantics MoonBit's integer division and
-/// modulo have, and the one a reader expects from `a / b` in a proof.
-pub fn euclid_div(a : Int, b : Int) -> Int {
+/// Truncating integer division — the semantics MoonBit's `/` has: the quotient
+/// rounds toward zero, so `-1 / 2 == 0` and `7 / -2 == -3`. It is *not* floor
+/// division; using floor here would make `-1 / 2 < 0` vacuously true while
+/// MoonBit evaluates it to `0 < 0`, i.e. false, and a verifier would report a
+/// false assertion as proven.
+pub fn trunc_div(a : Int, b : Int) -> Int {
   if b == 0 {
     return 0
   }
-  let mut q = a / b
-  let r = a - q * b
-  if r < 0 {
-    if b > 0 {
-      q = q - 1
-    } else {
-      q = q + 1
-    }
-  }
-  q
+  a / b
 }
 
 ///|
-/// Euclidean remainder, always in `[0, |b|)`.
-pub fn euclid_mod(a : Int, b : Int) -> Int {
+/// Truncating integer remainder — the semantics MoonBit's `%` has: the sign
+/// follows the dividend, so `-1 % 2 == -1` and `7 % -2 == 1`, and the
+/// remainder always satisfies `a == (a / b) * b + (a % b)`.
+pub fn trunc_mod(a : Int, b : Int) -> Int {
   if b == 0 {
     return 0
   }
-  let mut r = a - euclid_div(a, b) * b
-  if r < 0 {
-    r = r + (if b < 0 { 0 - b } else { b })
-  }
-  r
+  a % b
 }
 
 ///|

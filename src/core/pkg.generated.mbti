@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "NaIWaniubi/moonprove/src/core"
 
 import {
@@ -10,69 +10,80 @@ import {
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct Goal {
   label : String
   span : Span
   assumptions : Array[Term]
   conclusion : Term
-} derive(Eq, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) enum GoalOutcome {
   Holds
   Violated(Map[Int32, Int32], Array[SolverStep])
   Bounded(String)
   Unknown(String)
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct GoalResult {
   goal : Goal
   outcome : GoalOutcome
   paths : Int32
   queries : Int32
   millis : Int32
-} derive(@debug.Debug)
+}
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Pos {
   line : Int32
   col : Int32
-} derive(Eq, Hash, @debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) struct Report {
   results : Array[GoalResult]
   vars : Array[SymVar]
   functions : Array[String]
   truncated : Int32
-} derive(@debug.Debug)
+}
 
+#derive(@debug.Debug)
 pub(all) enum Sat {
   Sat(Map[Int32, Int32])
   Unsat
   Unknown(String)
-} derive(@debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SolverStep {
   kind : String
   detail : String
   depth : Int32
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Sort {
   Int(Int32)
   Bool
   Nat
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Span {
   start : Pos
   end : Pos
-} derive(Eq, Hash, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SymVar {
   id : Int32
   name : String
   sort : Sort
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Term {
   Lit(Int32)
   Var(Int32)
@@ -96,7 +107,7 @@ pub(all) enum Term {
   Or(Term, Term)
   True
   False
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

@@ -72,6 +72,43 @@ test "a trivially false constraint is unsatisfiable" {
 }
 
 ///|
+fn division_rewrite_agrees(orig : @core.Term) -> Bool {
+  let rewritten = clear_division(orig)
+  let env : Map[Int32, Int] = Map([])
+  let mut x = -12
+  while x <= 12 {
+    let mut b = -12
+    while b <= 12 {
+      env.set(1, x)
+      env.set(2, b)
+      if eval_bool(orig, env) != eval_bool(rewritten, env) {
+        return false
+      }
+      b = b + 1
+    }
+    x = x + 1
+  }
+  true
+}
+
+///|
+test "division comparison rewrites agree with truncating division" {
+  // Every sign combination is checked exhaustively: the negative-dividend
+  // branch is where floor semantics used to disagree with MoonBit.
+  let x : @core.Term = Var(1)
+  let b : @core.Term = Var(2)
+  for k in [1, 2, 3, 5] {
+    assert_true(division_rewrite_agrees(Lt(DivLit(x, k), b)))
+    assert_true(division_rewrite_agrees(Le(DivLit(x, k), b)))
+    assert_true(division_rewrite_agrees(Eq(DivLit(x, k), b)))
+    assert_true(division_rewrite_agrees(Lt(b, DivLit(x, k))))
+    assert_true(division_rewrite_agrees(Le(b, DivLit(x, k))))
+    assert_true(division_rewrite_agrees(Eq(b, DivLit(x, k))))
+    assert_true(division_rewrite_agrees(Not(Eq(DivLit(x, k), b))))
+  }
+}
+
+///|
 test "no constraints is satisfiable with the empty model" {
   let vars = vars_for([1])
   let (sat, _) = solve(vars, [])

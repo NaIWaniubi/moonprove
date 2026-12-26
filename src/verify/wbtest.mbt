@@ -145,6 +145,50 @@ test "an assertion that fails inside the box is refuted, not proven" {
 }
 
 ///|
+test "negative division is not proven by floor-division semantics" {
+  // The initial-review counterexample: MoonBit evaluates -1 / 2 to 0, so
+  // `0 < 0` is false. A verifier using floor division (where -1 / 2 == -1)
+  // reports this false assertion as proven.
+  let source =
+    "fn f() {\n  assert -1 / 2 < 0\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("violated"))
+}
+
+///|
+test "negative literal division and remainder follow MoonBit truncation" {
+  let source =
+    "fn f() {\n  assert -1 / 2 == 0\n  assert -7 / 3 == -2\n  assert -1 % 2 == -1\n  assert -7 % 3 == -1\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 4)
+  for line in got {
+    assert_true(line.contains("holds"))
+  }
+}
+
+///|
+test "symbolic negative division is checked with truncation" {
+  // For x in [-4, 4], x / 2 < 0 is false at x = 0, so it must be refuted.
+  let source =
+    "fn f(x : Int) {\n  if x >= -4 && x <= 4 {\n    assert x / 2 < 0\n  }\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 1)
+  assert_true(got[0].contains("violated"))
+}
+
+///|
+test "negative division under a negative precondition is proven" {
+  let source =
+    "fn f(x : Int) {\n  if x >= -4 && x <= -1 {\n    assert x / 2 <= 0\n    assert x % 2 <= 0\n  }\n}\n"
+  let got = verdicts(source)
+  assert_eq(got.length(), 2)
+  for line in got {
+    assert_true(line.contains("holds"))
+  }
+}
+
+///|
 test "a division by a literal keeps the assertion provable" {
   let source =
     "fn f(x : Int) {\n  if x >= 0 {\n    assert x / 2 >= 0\n  }\n}\n"

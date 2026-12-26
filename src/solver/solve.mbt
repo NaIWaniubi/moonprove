@@ -209,11 +209,32 @@ fn solve_budgeted(
     Some(ranges) => keep.map(fn(c) { drop_redundant_wraps(c, ranges) })
     None => keep
   }
-  // Floor division binds tightly to its comparison: for integer `t`, positive `k`
-  // and integer `c`, `t / k < c` iff `t < c*k`, and `t / k <= c` iff `t < (c+1)*k`.
-  // Rewriting the comparison lets the linear fragment see the quotient, which is
-  // what makes a midpoint bound provable instead of merely plausible.
+  // Division reads differently for negative dividends because MoonBit truncates
+  // toward zero (`-1 / 2 == 0`): `t / k < c` is `t < c*k` only when `t >= 0`,
+  // and `t <= (c-1)*k` when `t < 0`. Rewriting the comparison into that exact
+  // sign-split disjunction lets the linear fragment see the quotient without
+  // changing its meaning. Any introduced disjunction is split by the normal
+  // disjunction machinery in the recursive call below.
   let divided = unwrapped.map(fn(c) { clear_division(c) })
+  let divided_parts : Array[@core.Term] = []
+  for c in divided {
+    flatten_conjunct(c, divided_parts)
+  }
+  let divided_has_or = divided_parts.any(fn(c) {
+    match c {
+      @core.Term::Or(_, _) => true
+      _ => false
+    }
+  })
+  if divided_has_or {
+    if depth >= 8 {
+      return (
+        @core.Sat::Unknown("too many disjunction splits"),
+        { steps: stepped, bounds: [], tried: 0 },
+      )
+    }
+    return solve_budgeted(vars, divided, budget, depth + 1)
+  }
   let bounds_conflict = match narrowed {
     Some(ranges) =>
       // Only meaning-preserving rewrites feed the interval check. Replacing a
@@ -591,22 +612,22 @@ pub fn eval_int_opt(t : @core.Term, model : Map[Int32, Int]) -> Int? {
       }
     DivLit(a, k) =>
       match eval_int_opt(a, model) {
-        Some(x) => if k == 0 { None } else { Some(euclid_div(x, k)) }
+        Some(x) => if k == 0 { None } else { Some(trunc_div(x, k)) }
         None => None
       }
     ModLit(a, k) =>
       match eval_int_opt(a, model) {
-        Some(x) => if k == 0 { None } else { Some(euclid_mod(x, k)) }
+        Some(x) => if k == 0 { None } else { Some(trunc_mod(x, k)) }
         None => None
       }
     Div(a, b) =>
       match (eval_int_opt(a, model), eval_int_opt(b, model)) {
-        (Some(x), Some(y)) => if y == 0 { None } else { Some(euclid_div(x, y)) }
+        (Some(x), Some(y)) => if y == 0 { None } else { Some(trunc_div(x, y)) }
         (_, _) => None
       }
     Rem(a, b) =>
       match (eval_int_opt(a, model), eval_int_opt(b, model)) {
-        (Some(x), Some(y)) => if y == 0 { None } else { Some(euclid_mod(x, y)) }
+        (Some(x), Some(y)) => if y == 0 { None } else { Some(trunc_mod(x, y)) }
         (_, _) => None
       }
     Neg(a) =>
@@ -1157,7 +1178,7 @@ fn term_range(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> (Int, Int)? {
       match term_range(a, ranges) {
         Some(r) =>
           if k > 0 {
-            Some((euclid_div(r.0, k), euclid_div(r.1, k)))
+            Some((trunc_div(r.0, k), trunc_div(r.1, k)))
           } else {
             None
           }
@@ -1165,7 +1186,18 @@ fn term_range(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> (Int, Int)? {
       }
     ModLit(a, k) =>
       match term_range(a, ranges) {
-        Some(_) => if k > 0 { Some((0, k - 1)) } else { None }
+        Some(r) =>
+          if k > 0 {
+            // Truncating remainder takes the sign of the dividend: a range that
+            // can be negative can produce remainders down to -(k-1), and a range
+            // that can be positive produces remainders up to k-1. Assuming
+            // `[0, k-1]` is only true for a non-negative dividend.
+            let low = if r.0 < 0 { 0 - (k - 1) } else { 0 }
+            let high = if r.1 > 0 { k - 1 } else { 0 }
+            Some((low, high))
+          } else {
+            None
+          }
         None => None
       }
     Neg(a) =>
@@ -1220,90 +1252,91 @@ fn term_range(t : @core.Term, ranges : Map[Int32, (Int, Int)]) -> (Int, Int)? {
 /// Clear a division by a positive literal from a comparison, without requiring
 /// the other side to be a constant.
 ///
-/// For integer `a`, positive literal `k` and integer `b` (Euclidean floor
-/// division):
-///   `a / k <  b`  <=>  `a < b * k`
-///   `a / k <= b`  <=>  `a < (b + 1) * k`
-///   `b <  a / k`  <=>  `(b + 1) * k <= a`
-///   `b <= a / k`  <=>  `b * k <= a`
-///   `a / k == b`  <=>  `b * k <= a < (b + 1) * k`
+/// MoonBit division truncates toward zero (`-1 / 2 == 0`), so the integer
+/// equivalences depend on the sign of the dividend `x`:
 ///
-/// Both directions hold over the integers, so the rewrite is meaning-preserving
-/// and safe to feed to refutation. The other side may be any term, not just a
-/// literal: this is what lets the midpoint query `(lo + hi) / 2 >= lo` reach the
-/// linear solver. (An earlier version also tried replacing divisions by the
-/// endpoint of the operand's range; that is *not* implied by the original and
-/// was removed because it could refute satisfiable queries.)
+///   x >= 0 (floor):  x / k < b  <=>  x < b * k
+///   x <  0 (ceil):   x / k < b  <=>  x <= (b - 1) * k
+///
+/// and similarly for `<=` and `==`, with the quotient on either side. Each
+/// rewrite is an exact disjunction over the sign of `x`; `solve_budgeted`
+/// case-splits that disjunction so every branch reaches the linear fragment.
+/// Applying the floor rule to negative dividends is the bug that made
+/// `assert -1 / 2 < 0` "proven" while MoonBit evaluates it to `0 < 0`, false.
 fn clear_division(t : @core.Term) -> @core.Term {
   match t {
     Lt(a, b) =>
-      match a {
-        DivLit(inner, k) =>
-          if k > 0 {
-            Lt(clear_division(inner), MulLit(clear_division(b), k))
-          } else {
-            t
-          }
-        _ =>
-          match b {
-            DivLit(inner, k) =>
-              if k > 0 {
-                Le(MulLit(Add(clear_division(a), Lit(1)), k), clear_division(inner))
-              } else {
-                t
-              }
-            _ => Lt(a, b)
-          }
+      match (a, b) {
+        (DivLit(x, k), _) => if k > 0 { div_lt_lhs(x, k, b) } else { t }
+        (_, DivLit(x, k)) => if k > 0 { div_lt_rhs(x, k, a) } else { t }
+        _ => t
       }
     Le(a, b) =>
-      match a {
-        DivLit(inner, k) =>
-          if k > 0 {
-            Lt(clear_division(inner), MulLit(Add(clear_division(b), Lit(1)), k))
-          } else {
-            t
-          }
-        _ =>
-          match b {
-            DivLit(inner, k) =>
-              if k > 0 {
-                Le(MulLit(clear_division(a), k), clear_division(inner))
-              } else {
-                t
-              }
-            _ => Le(a, b)
-          }
+      match (a, b) {
+        (DivLit(x, k), _) => if k > 0 { div_le_lhs(x, k, b) } else { t }
+        (_, DivLit(x, k)) => if k > 0 { div_le_rhs(x, k, a) } else { t }
+        _ => t
       }
     Eq(a, b) =>
-      match a {
-        DivLit(inner, k) =>
-          if k > 0 {
-            let rhs = clear_division(b)
-            And(
-              Le(MulLit(rhs, k), clear_division(inner)),
-              Lt(clear_division(inner), MulLit(Add(rhs, Lit(1)), k)),
-            )
-          } else {
-            t
-          }
-        _ =>
-          match b {
-            DivLit(inner, k) =>
-              if k > 0 {
-                let lhs = clear_division(a)
-                And(
-                  Le(MulLit(lhs, k), clear_division(inner)),
-                  Lt(clear_division(inner), MulLit(Add(lhs, Lit(1)), k)),
-                )
-              } else {
-                t
-              }
-            _ => Eq(a, b)
-          }
+      match (a, b) {
+        (DivLit(x, k), _) => if k > 0 { div_eq(x, k, b) } else { t }
+        (_, DivLit(x, k)) => if k > 0 { div_eq(x, k, a) } else { t }
+        _ => t
       }
     And(a, b) => And(clear_division(a), clear_division(b))
     Or(a, b) => Or(clear_division(a), clear_division(b))
-    Not(a) => Not(clear_division(a))
+    Not(a) => simplify(Not(clear_division(a)))
     _ => t
   }
+}
+
+///|
+/// `x / k < b` for positive literal `k`, split on the sign of `x`.
+fn div_lt_lhs(x : @core.Term, k : Int, b : @core.Term) -> @core.Term {
+  Or(
+    And(Le(Lit(0), x), Lt(x, MulLit(b, k))),
+    And(Lt(x, Lit(0)), Le(x, MulLit(Sub(b, Lit(1)), k))),
+  )
+}
+
+///|
+/// `b < x / k` for positive literal `k`, split on the sign of `x`.
+fn div_lt_rhs(x : @core.Term, k : Int, b : @core.Term) -> @core.Term {
+  Or(
+    And(Le(Lit(0), x), Le(MulLit(Add(b, Lit(1)), k), x)),
+    And(Lt(x, Lit(0)), Lt(MulLit(b, k), x)),
+  )
+}
+
+///|
+/// `x / k <= b` for positive literal `k`, split on the sign of `x`.
+fn div_le_lhs(x : @core.Term, k : Int, b : @core.Term) -> @core.Term {
+  Or(
+    And(Le(Lit(0), x), Lt(x, MulLit(Add(b, Lit(1)), k))),
+    And(Lt(x, Lit(0)), Le(x, MulLit(b, k))),
+  )
+}
+
+///|
+/// `b <= x / k` for positive literal `k`, split on the sign of `x`.
+fn div_le_rhs(x : @core.Term, k : Int, b : @core.Term) -> @core.Term {
+  Or(
+    And(Le(Lit(0), x), Le(MulLit(b, k), x)),
+    And(Lt(x, Lit(0)), Lt(MulLit(Sub(b, Lit(1)), k), x)),
+  )
+}
+
+///|
+/// `x / k == b` for positive literal `k`, split on the sign of `x`.
+fn div_eq(x : @core.Term, k : Int, b : @core.Term) -> @core.Term {
+  Or(
+    And(
+      Le(Lit(0), x),
+      And(Le(MulLit(b, k), x), Lt(x, MulLit(Add(b, Lit(1)), k))),
+    ),
+    And(
+      Lt(x, Lit(0)),
+      And(Lt(MulLit(Sub(b, Lit(1)), k), x), Le(x, MulLit(b, k))),
+    ),
+  )
 }
