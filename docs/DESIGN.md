@@ -191,6 +191,6 @@ x <  0:                  x / k == b  ⟺   (b-1)·k < x <= b·k
 - `assert` / `require` / `ensure` / `invariant` 的每一条在源码出现且可达的义务都必定出现在报告中，判决为 proven / violated / unknown 之一；不支持的表达式只产生 `unknown(reason)`，绝不消失；
 - 所有可满足的反例都来自约束内并被重新校验的模型（范围 + `eval_bool`）；tainted 路径上的模型降级为 `unknown`；
 - 循环归纳按第 5 节的 havoc 语义实现，退出后只假设已证明的 invariant；无 invariant 的循环 havoc 并 taint；
-- 66 个单元测试（含随机 4-bit 差分对拍）与 10 个语料样例、CLI smoke、浏览器 e2e 全部通过；`examples/02`、`examples/03` 的断言现在全部可证（3/3），`examples/04` 给出 `x = y = 1073741823` 下 `x + y + 2` 回绕的真实反例。
+- 71 个单元测试（含随机 4-bit 差分对拍）与 10 个语料样例、CLI smoke、浏览器 e2e 全部通过；`examples/02`、`examples/03` 的断言现在全部可证（3/3），`examples/04` 给出 `x = y = 1073741823` 下 `x + y + 2` 回绕的真实反例。
 
 这次整改补充到 README 的同名小节，并保留全部历史缺陷记录：一个验证器曾经证明过假命题，使用者有权知道。
