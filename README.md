@@ -152,11 +152,13 @@ e2e 测试检查的不是"页面能加载"，而是读 DOM 里的计数和反例
 
 ## 快速开始
 
+已发布到 mooncakes.io：`moon add NaIWaniubi/moonprove`（库用法）；CLI 可按下面步骤从源码构建。
+
 ```bash
 # 需要 MoonBit 工具链
 curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
 
-./dev.sh check                                  # 类型检查，0 warning
+./dev.sh check                                  # 类型检查
 ./dev.sh test                                   # 71 个单元测试
 ./dev.sh build --target native --release cmd/main
 

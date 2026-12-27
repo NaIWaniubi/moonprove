@@ -44,4 +44,4 @@ moonprove 走反方向：对每条义务取否命题，问求解器"可满足吗
 
 ## 8 GitHub 仓库链接
 
-https://github.com/NaIWaniubi/moonprove — 最新 @0.2.0，CI 绿。
+https://github.com/NaIWaniubi/moonprove — 最新 @0.2.1，CI 绿；已发布到 mooncakes.io（`NaIWaniubi/moonprove@0.2.1`）。
